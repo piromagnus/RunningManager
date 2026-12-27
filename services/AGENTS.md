@@ -11,7 +11,10 @@ Domain services for planning, analytics, metrics, and external integrations.
 | `analytics_service.py` | Weekly/daily data loading, planned vs actual |
 | `interval_utils.py` | Interval step normalization and serialization |
 | `timeseries_service.py` | Activity timeseries loading + cached metrics |
-| `strava_service.py` | Strava OAuth, sync, caching |
+| `strava_service.py` | Strava OAuth, merge-safe sync, caching |
+| `strava_archive_service.py` | Strava GDPR ZIP archive import (merge-safe) |
+| `garmin_import_api.py` | Garmin Connect API sync (Fernet-encrypted tokens) |
+| `garmin_archive_service.py` | Garmin GDPR / FIT-GPX-TCX ZIP archive import (merge-safe) |
 | `garmin_import_service.py` | Garmin import (stub) |
 | `garmin_export_service.py` | TCX export for intervals |
 | `dashboard_data_service.py` | Dashboard data preprocessing |

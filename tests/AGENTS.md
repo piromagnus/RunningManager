@@ -17,6 +17,10 @@ Pytest test suite with fixtures and fakes.
 | `test_interval_utils.py` | Interval normalization tests |
 | `test_intervals_thresholds.py` | Threshold-based interval tests |
 | `test_strava_service.py` | Strava OAuth/sync tests |
+| `test_strava_archive_service.py` | Strava GDPR archive import tests |
+| `test_garmin_import_api.py` | Garmin Connect API sync & encrypted token tests |
+| `test_garmin_archive_service.py` | Garmin GDPR / track ZIP archive import tests |
+| `test_gpx_export.py` | Activity GPX export tests |
 | `test_linking_service.py` | Activity linking tests |
 | `test_activity_feed_service.py` | Feed building tests |
 | `test_activity_detail_service.py` | Detail loading tests |
