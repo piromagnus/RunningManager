@@ -1,0 +1,29 @@
+"""Copyright (C) 2025 Pierre Marrec
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Shared activity track parsing (FIT/GPX/TCX/GZ) and merge-safe helpers.
+"""
+
+from __future__ import annotations
+
+from core.ingestion.merge import (
+    apply_row_updates_inplace,
+    is_empty_value,
+    merge_activity_row_updates,
+    merge_fill_empty,
+    raw_needs_enrichment,
+)
+from core.ingestion.track_parser import TIMESERIES_COLUMNS, parse_strava_track_file
+
+parse_activity_track_file = parse_strava_track_file
+
+__all__ = [
+    "TIMESERIES_COLUMNS",
+    "apply_row_updates_inplace",
+    "is_empty_value",
+    "merge_activity_row_updates",
+    "merge_fill_empty",
+    "parse_activity_track_file",
+    "parse_strava_track_file",
+    "raw_needs_enrichment",
+]

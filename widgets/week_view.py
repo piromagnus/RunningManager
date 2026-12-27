@@ -168,7 +168,9 @@ def render_week_view(
                                         st.rerun()
                                     elif action.action == "view":
                                         st.session_state["session_view_sid"] = str(sid)
-                                        st.switch_page("pages/Session.py")
+                                        page_map = st.session_state.get("_page_map") or {}
+                                        if "session_detail" in page_map:
+                                            st.switch_page(page_map["session_detail"])
                         st.markdown("</div>", unsafe_allow_html=True)
                 else:
                     placeholder = build_empty_state_placeholder(day.strftime("%A"))

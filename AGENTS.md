@@ -4,10 +4,11 @@ Guidelines for AI coding agents working in this repository (Running Manager).
 
 ## Project Overview
 
-- Streamlit multi-page app for trail running coaching (single coach/athlete MVP)
-- Key domains: weekly planning, session templates, Strava/Garmin import, manual linking with RPE, analytics, TCX export
-- Storage: CSVs under `data/` with pandas; per-activity timeseries in `data/timeseries/`
-- Locale: UI shows fr-FR formatting (decimal comma); CSV persists with `.`
+- Modular Streamlit app for trail running coaching (`core/` + 9 pluggable `modules/` toggleable in Settings)
+- Key domains: activities feed & GPX export, dashboard (load, PMC, REDI), analytics, weekly planner & session templates, race pacing, HR zones (GMM), speed profile, Strava & Garmin API/archive import
+- Storage: Embedded DuckDB (`data/running_manager.duckdb`) + ZSTD Parquet (`data/parquet/`) with idempotent CSV auto-migration and portable dot-decimal CSV export (excluding secrets)
+- Visualization: Apache ECharts (`streamlit-echarts`) with LTTB downsampling + PyDeck maps
+- Locale: UI shows fr-FR formatting (decimal comma); portable CSV exports persist with `.`
 
 See `.taskmaster/docs/prd.txt` for full requirements.
 
@@ -15,15 +16,15 @@ See `.taskmaster/docs/prd.txt` for full requirements.
 
 | Directory | Purpose | See |
 |-----------|---------|-----|
-| `data/` | CSV tables and timeseries | [data/AGENTS.md](data/AGENTS.md) |
-| `persistence/` | CSV storage and repositories | [persistence/AGENTS.md](persistence/AGENTS.md) |
-| `services/` | Domain services | [services/AGENTS.md](services/AGENTS.md) |
-| `utils/` | Config, formatting, helpers | [utils/AGENTS.md](utils/AGENTS.md) |
-| `pages/` | Streamlit UI pages | [pages/AGENTS.md](pages/AGENTS.md) |
-| `widgets/` | Reusable UI components | [widgets/AGENTS.md](widgets/AGENTS.md) |
-| `graph/` | Visualization components | [graph/AGENTS.md](graph/AGENTS.md) |
-| `ui/` | Complex UI widgets | [ui/AGENTS.md](ui/AGENTS.md) |
-| `tests/` | Pytest suite | [tests/AGENTS.md](tests/AGENTS.md) |
+| `core/` | CoreAPI, DuckDB/Parquet store, EventBus, ModuleRegistry, UI/ECharts kit, core pages | [core/AGENTS.md](core/AGENTS.md) |
+| `modules/` | 9 pluggable feature modules (each with `manifest.py`, pages, slots, hooks) | [modules/AGENTS.md](modules/AGENTS.md) |
+| `data/` | DuckDB database, Parquet ZSTD datasets, and legacy/portable CSVs | [data/AGENTS.md](data/AGENTS.md) |
+| `persistence/` | Repository schemas and legacy CSV storage | [persistence/AGENTS.md](persistence/AGENTS.md) |
+| `services/` | Domain computation services | [services/AGENTS.md](services/AGENTS.md) |
+| `utils/` | Shared helpers, formatting, GPX parser/exporter | [utils/AGENTS.md](utils/AGENTS.md) |
+| `widgets/` | Reusable planner/comparison UI components | [widgets/AGENTS.md](widgets/AGENTS.md) |
+| `ui/` | Interval editor widget | [ui/AGENTS.md](ui/AGENTS.md) |
+| `tests/` | Pytest suite + architecture/parity/latency contract tests | [tests/AGENTS.md](tests/AGENTS.md) |
 
 ## Data Model Overview
 

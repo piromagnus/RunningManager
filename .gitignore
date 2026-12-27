@@ -16,6 +16,9 @@ data/timeseries
 data/laps
 data/hr_zones
 data/exp_perf_predictions/
+data/running_manager.duckdb*
+data/parquet/
+data/portable_export_csv/
 
 .python-version
 .venv/

@@ -40,7 +40,7 @@ def filter_series_outliers(
 
     result = df.copy()
 
-    values = pd.to_numeric(result[value_col], errors="coerce")
+    values = pd.to_numeric(result[value_col], errors="coerce").astype("float64")
     if reference_col is None:
         reference = pd.Series(np.arange(len(result)), index=result.index)
         window_span = float(window)

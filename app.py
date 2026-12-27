@@ -1,62 +1,68 @@
 """Copyright (C) 2025 Pierre Marrec
 SPDX-License-Identifier: GPL-3.0-or-later
+
+RunningManager Streamlit Shell (< 75 lines).
+Bootstraps CoreAPI (DuckDB + Parquet ZSTD), loads enabled modules from
+ModuleRegistry, and constructs st.navigation dynamically.
 """
 
+from __future__ import annotations
+
+from typing import Callable, Dict
+
 import streamlit as st
-from streamlit.logger import get_logger
 
+from core.api import CoreAPI, get_core_api
+from core.pages import render_athlete_page, render_home_page, render_settings_page
+from core.ui.theme import apply_theme
+from modules import all_module_manifests
 from utils.auth_state import init_session_state
-from utils.config import load_config, redact
 from utils.formatting import set_locale
-from utils.styling import apply_theme
-
-logger = get_logger(__name__)
 
 
-def render_home() -> None:
-    cfg = st.session_state["app_config"]
-    st.title("Running Manager")
-    st.caption("Use the sidebar to navigate between pages.")
+def _make_page_fn(api: CoreAPI, render_fn: Callable[[CoreAPI], None]) -> Callable[[], None]:
+    def _run() -> None:
+        render_fn(api)
 
-    with st.expander("Environment (sanitized)", expanded=False):
-        st.write(
-            {
-                "DATA_DIR": str(cfg.data_dir),
-                "STRAVA_CLIENT_ID": redact(cfg.strava_client_id),
-                "STRAVA_REDIRECT_URI": cfg.strava_redirect_uri or "",
-            }
-        )
+    return _run
 
 
-def main():
+def main() -> None:
     st.set_page_config(page_title="Running Manager", layout="wide")
-    # load_dotenv()
-    cfg = load_config()
-    # if cfg.mapbox_token:
-    #     os.environ.setdefault("MAPBOX_API_KEY", cfg.mapbox_token)
-    #     os.environ.setdefault("MAPBOX_TOKEN", cfg.mapbox_token)
     set_locale("fr_FR")
     init_session_state()
     apply_theme()
-    st.session_state.setdefault("app_config", cfg)
-    st.session_state.setdefault("mapbox_token", cfg.mapbox_token)
-    logger.debug("cfg.mapbox: %s", cfg.mapbox_token)
 
-    pages = [
-        st.Page(render_home, title="Running Manager"),
-        st.Page("pages/Dashboard.py", title="Dashboard"),
-        st.Page("pages/Activities.py", title="Activities"),
-        st.Page("pages/Activity.py", title="Activity"),
-        st.Page("pages/Analytics.py", title="Analytics"),
-        st.Page("pages/Planner.py", title="Planner"),
-        st.Page("pages/Session.py", title="Session"),
-        st.Page("pages/SessionCreator.py", title="Session Creator"),
-        st.Page("pages/Goals.py", title="Goals"),
-        st.Page("pages/RacePacing.py", title="Race Pacing"),
-        st.Page("pages/Athlete.py", title="Athlete"),
-        st.Page("pages/Settings.py", title="Settings"),
+    api = get_core_api(manifests=all_module_manifests())
+    st.session_state["app_config"] = api.config
+    st.session_state["core_api"] = api
+
+    page_map: Dict[str, st.Page] = {}
+    core_pages = [
+        ("home", st.Page(_make_page_fn(api, render_home_page), title="Running Manager", icon="🏔️", url_path="home")),
+        ("athlete", st.Page(_make_page_fn(api, render_athlete_page), title="Athlete", icon="👤", url_path="athlete")),
+        (
+            "settings",
+            st.Page(_make_page_fn(api, render_settings_page), title="Settings", icon="⚙️", url_path="settings"),
+        ),
     ]
-    st.navigation(pages).run()
+    for pid, p in core_pages:
+        page_map[pid] = p
+
+    nav_pages = [core_pages[0][1]]
+    for spec in api.registry.enabled_pages():
+        page = st.Page(
+            _make_page_fn(api, spec.render),
+            title=spec.title,
+            icon=spec.icon,
+            url_path=spec.url_path or spec.page_id,
+        )
+        page_map[spec.page_id] = page
+        nav_pages.append(page)
+    nav_pages.extend([core_pages[1][1], core_pages[2][1]])
+
+    st.session_state["_page_map"] = page_map
+    st.navigation(nav_pages).run()
 
 
 if __name__ == "__main__":

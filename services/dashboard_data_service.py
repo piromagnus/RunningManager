@@ -91,7 +91,7 @@ def load_hr_speed_data(
     Returns:
         Tuple of (centers_df, slope, intercept, r_squared, std_err)
     """
-    from graph.hr_speed import compute_weighted_regression
+    from modules.speed_profile.regression import compute_weighted_regression
 
     # Get activities in date range
     acts_df = storage.read_csv("activities_metrics.csv")

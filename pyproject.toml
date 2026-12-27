@@ -9,10 +9,11 @@ authors = [{ name = "Pierre Marrec", email = "botve.pmarre@gmail.com" }]
 
 dependencies = [
   "streamlit>=1.37",
+  "streamlit-echarts>=0.4.0",
+  "duckdb>=1.2",
+  "pyarrow>=18",
   "pandas>=2.2",
   "numpy>=2",
-  "altair>=5",
-  "plotly>=5",
   "requests>=2.32",
   "python-dotenv>=1.0",
   "cryptography>=43",
@@ -23,10 +24,7 @@ dependencies = [
   "babel>=2.15",
   "pytest>=8.4.2",
   "ruff>=0.14.2",
-  "ipython>=9.6.0",
-  "ipykernel>=7.1.0",
   "haversine>=2.9.0",
-  "matplotlib>=3.10.7",
   "scikit-learn>=1.7.2",
 ]
 

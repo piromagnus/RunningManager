@@ -1,0 +1,127 @@
+"""Copyright (C) 2025 Pierre Marrec
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Activity Detail page (< 190 lines): core KPIs, GPX export, ECharts timeseries
++ elevation + PyDeck GPS map, and extensible action/tab slots for pluggable modules.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pandas as pd
+import pydeck as pdk
+import streamlit as st
+
+from core.metrics import MetricsEngine
+from core.ui.components import render_kpi_row, render_slot_tabs
+from core.ui.echarts import render_echarts
+from modules.activities.charts import build_elevation_option, build_timeseries_option
+from services.activity_detail_service import ActivityDetailService
+from utils.formatting import fmt_decimal, fmt_km, fmt_m, format_duration
+from utils.gpx_export import build_gpx_export
+
+
+def _render_gps_map(ts_df: pd.DataFrame) -> None:
+    if ts_df.empty or not {"lat", "lon"}.issubset(ts_df.columns):
+        st.info("Aucune trace GPS exploitable pour cette activité.")
+        return
+    coords = ts_df[["lat", "lon"]].apply(pd.to_numeric, errors="coerce").dropna()
+    coords = coords[coords["lat"].between(-90, 90) & coords["lon"].between(-180, 180)]
+    if len(coords) < 2:
+        st.info("Trace GPS insuffisante (< 2 points).")
+        return
+    path_data = [{"path": coords[["lon", "lat"]].values.tolist()}]
+    layer = pdk.Layer(
+        "PathLayer",
+        data=path_data,
+        get_path="path",
+        get_color=[249, 115, 22],
+        width_scale=4,
+        width_min_pixels=3,
+    )
+    view = pdk.ViewState(
+        latitude=float(coords["lat"].mean()),
+        longitude=float(coords["lon"].mean()),
+        zoom=12,
+    )
+    st.pydeck_chart(pdk.Deck(layers=[layer], initial_view_state=view), use_container_width=True)
+
+
+def render_activity_detail_page(api: Any) -> None:
+    """Render single activity detail view with dynamic module slots."""
+    activity_id = st.session_state.get("selected_activity_id") or st.session_state.get("activity_detail_id")
+    if not activity_id:
+        acts = api.store.read_csv("activities.csv")
+        if acts.empty:
+            st.info("Aucune activité disponible.")
+            return
+        options = {
+            f"{r.get('name') or 'Activité'} ({r['activityId']})": str(r["activityId"])
+            for _, r in acts.head(100).iterrows()
+        }
+        chosen = st.selectbox("Choisir une activité", list(options.keys()))
+        activity_id = options[chosen]
+    activity_id = str(activity_id)
+
+    detail_svc = ActivityDetailService(api.store, api.config)
+    detail = detail_svc.load_activity(activity_id)
+    if detail is None:
+        st.error(f"Activité `{activity_id}` introuvable.")
+        return
+
+    ts_df = api.store.read_activity_dataset("timeseries", activity_id)
+    st.title(detail.title or f"Activité {activity_id}")
+    st.caption(f"{detail.sport_type or ''} · ID `{activity_id}`")
+
+    render_kpi_row(
+        [
+            ("Distance", fmt_km(detail.distance_km or 0.0), None),
+            ("Dénivelé +", fmt_m(detail.ascent_m or 0.0), None),
+            ("Durée", format_duration(int(detail.moving_sec or detail.elapsed_sec or 0)), None),
+            ("FC moyenne", f"{fmt_decimal(detail.avg_hr, 0)} bpm" if detail.avg_hr else "—", None),
+            ("TRIMP", fmt_decimal(detail.trimp, 1) if detail.trimp is not None else "—", None),
+        ]
+    )
+
+    # Action bar: Core actions + active module action slots
+    action_contribs = api.registry.slots_for("activity.detail.actions")
+    cols = st.columns(2 + len(action_contribs))
+    if cols[0].button("Recalculer métriques", key=f"det_rec_{activity_id}", use_container_width=True):
+        MetricsEngine(api).recompute_for_activities([activity_id], athlete_id=detail.athlete_id)
+        st.success("Métriques recalculées.")
+        st.rerun()
+
+    gpx_bytes = build_gpx_export(ts_df, name=detail.title or f"activity-{activity_id}") if not ts_df.empty else None
+    if gpx_bytes:
+        cols[1].download_button(
+            "Exporter GPX",
+            data=gpx_bytes,
+            file_name=f"activity-{activity_id}.gpx",
+            mime="application/gpx+xml",
+            use_container_width=True,
+        )
+    else:
+        cols[1].button("Exporter GPX", disabled=True, use_container_width=True)
+
+    ctx = {"activity_id": activity_id, "detail": detail, "timeseries_df": ts_df}
+    for col, contrib in zip(cols[2:], action_contribs):
+        with col:
+            contrib.render(api, ctx)
+
+    # Tabs: Core Timeseries & Map + dynamic module tabs (planner, race_pacing, hr_zones, speed_profile)
+    def _render_overview_tab() -> None:
+        if ts_df.empty:
+            st.info("Aucune série temporelle enregistrée pour cette activité.")
+            return
+        render_echarts(build_timeseries_option(ts_df), height=340, key=f"ts_{activity_id}")
+        render_echarts(build_elevation_option(ts_df), height=260, key=f"el_{activity_id}")
+        with st.expander("Carte GPS", expanded=True):
+            _render_gps_map(ts_df)
+
+    render_slot_tabs(
+        api,
+        base_tabs=[("📈 Séries & Carte", _render_overview_tab)],
+        slot_name="activity.detail.tabs",
+        context=ctx,
+    )

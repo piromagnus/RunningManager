@@ -1,0 +1,20 @@
+# Core Layer
+
+Indispensable foundation of RunningManager. **Invariant**: `core/` MUST NEVER import `modules.*` (enforced by AST test in `tests/test_architecture_and_parity.py`).
+
+## Layout
+
+| Path | Purpose |
+|------|---------|
+| `core/api.py` | `CoreAPI` façade + process-wide singleton (`get_core_api`, `create_core_api`) |
+| `core/config.py` | `.env` configuration loader + `redact()` |
+| `core/security.py` | Fernet encryption/decryption (`get_fernet`, `encrypt_text`, `decrypt_text`) |
+| `core/time.py` | Vectorized UTC timestamp parser, `sort_by_timestamp`, ISO week helpers |
+| `core/events.py` | Typed `EventBus` (auto-skips handlers of disabled modules) |
+| `core/storage/duckdb_store.py` | Embedded `DuckDBStore` + ZSTD Parquet datasets + CSV migration & portable export + `module_settings` |
+| `core/modules/contract.py` | `ModuleManifest`, `PageSpec`, `SlotContribution`, `EventSubscription` |
+| `core/modules/registry.py` | `ModuleRegistry` (toggles, dependencies, pages, UI slots, EventBus hooks) |
+| `core/ingestion/` | Shared FIT/GPX/TCX/GZ track parser + merge-safe helpers |
+| `core/metrics/` | `MetricsEngine` façade + `physiological.py` (30 reusable analytics helpers) |
+| `core/ui/` | Apache ECharts builders, LTTB downsampling, CSS design system, KPI cards, Slot renderers |
+| `core/pages/` | Always-on core pages: `home.py`, `athlete.py`, `settings.py` (with Modules toggle UI) |

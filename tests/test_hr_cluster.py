@@ -7,7 +7,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from graph.hr_cluster import _fit_regression_with_outliers
+from modules.speed_profile.regression import _fit_regression_with_outliers
 
 
 def test_fit_regression_outliers_with_non_contiguous_index(monkeypatch) -> None:

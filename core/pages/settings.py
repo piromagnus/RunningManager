@@ -1,0 +1,183 @@
+"""Copyright (C) 2025 Pierre Marrec
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Core Settings page: Module toggles (enable/disable), Coach parameters,
+DuckDB/Parquet maintenance + portable CSV export, and Integrations slot.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Dict
+
+import streamlit as st
+
+from core.metrics import MetricsEngine
+from core.ui.components import render_slot_sections, select_athlete
+from persistence.repositories import SettingsRepo
+from utils.coercion import coerce_float, coerce_int
+
+_CATEGORY_LABELS = {
+    "core_view": "Vues principales",
+    "analysis": "Analyses avancées",
+    "coaching": "Coaching & planification",
+    "integration": "Intégrations & imports",
+}
+
+
+def _render_modules_tab(api: Any) -> None:
+    st.caption(
+        "Activez ou désactivez chaque module à chaud. Désactiver un module le retire "
+        "de la navigation, de ses onglets/actions injectés et des calculs automatiques post-import."
+    )
+    manifests = api.registry.all_manifests()
+    all_ids = [m.id for m in manifests]
+
+    p1, p2, _ = st.columns([1, 1, 3])
+    if p1.button("Tout activer", use_container_width=True):
+        api.registry.set_preset(all_ids)
+        st.rerun()
+    if p2.button("Mode essentiel", use_container_width=True):
+        api.registry.set_preset(["activities", "dashboard", "integrations_strava", "integrations_garmin"])
+        st.rerun()
+
+    by_cat: Dict[str, list] = {}
+    for m in manifests:
+        by_cat.setdefault(m.category, []).append(m)
+
+    for cat in ("core_view", "analysis", "coaching", "integration"):
+        group = by_cat.get(cat, [])
+        if not group:
+            continue
+        st.markdown(f"#### {_CATEGORY_LABELS.get(cat, cat)}")
+        for manifest in group:
+            raw_on = api.registry.raw_enabled_flag(manifest.id)
+            missing_deps = api.registry.missing_dependencies(manifest.id)
+            deps_note = f" — ⚠️ Dépend de : {', '.join(missing_deps)}" if missing_deps and raw_on else ""
+            c_left, c_right = st.columns([4, 1])
+            c_left.markdown(
+                f"**{manifest.icon} {manifest.name}** `{manifest.id}`  \n"
+                f"<span style='font-size:0.84rem;color:#94A3B8;'>{manifest.description}{deps_note}</span>",
+                unsafe_allow_html=True,
+            )
+            toggled = c_right.toggle(
+                "Actif",
+                value=raw_on,
+                key=f"mod_toggle_{manifest.id}",
+                label_visibility="collapsed",
+            )
+            if toggled != raw_on:
+                api.registry.set_enabled(manifest.id, toggled)
+                st.rerun()
+
+
+def _render_coach_and_data_tab(api: Any, athlete_id: str | None) -> None:
+    settings_repo = SettingsRepo(api.store)
+    existing = settings_repo.get("coach-1") or {}
+
+    st.markdown("#### Paramètres Coach")
+    with st.form("coach_settings_form"):
+        c1, c2, c3 = st.columns(3)
+        dist_eq = c1.number_input(
+            "Facteur DistEq (km / m D+)",
+            min_value=0.0,
+            max_value=0.1,
+            value=float(coerce_float(existing.get("distanceEqFactor"), 0.01)),
+            step=0.001,
+            format="%.4f",
+        )
+        bike_dist = c2.number_input(
+            "Vélo DistEq (km)",
+            min_value=0.0,
+            max_value=2.0,
+            value=float(coerce_float(existing.get("bikeEqDistance"), 0.25)),
+            step=0.05,
+        )
+        bike_asc = c3.number_input(
+            "Vélo DistEq (D+)",
+            min_value=0.0,
+            max_value=0.1,
+            value=float(coerce_float(existing.get("bikeEqAscent"), 0.005)),
+            step=0.001,
+            format="%.4f",
+        )
+        c4, c5, c6 = st.columns(3)
+        ski_dist = c4.number_input(
+            "Ski DistEq (km)",
+            min_value=0.0,
+            max_value=2.0,
+            value=float(coerce_float(existing.get("skiEqDistance"), 0.5)),
+            step=0.05,
+        )
+        ski_asc = c5.number_input(
+            "Ski DistEq (D+)",
+            min_value=0.0,
+            max_value=0.1,
+            value=float(coerce_float(existing.get("skiEqAscent"), 0.01)),
+            step=0.001,
+            format="%.4f",
+        )
+        strava_days = c6.number_input(
+            "Fenêtre synchro Strava (jours)",
+            min_value=1,
+            max_value=365,
+            value=int(coerce_int(existing.get("stravaSyncDays"), 14)),
+        )
+        if st.form_submit_button("Enregistrer les réglages", type="primary"):
+            payload = dict(existing)
+            payload.update(
+                {
+                    "coachId": "coach-1",
+                    "distanceEqFactor": dist_eq,
+                    "bikeEqDistance": bike_dist,
+                    "bikeEqAscent": bike_asc,
+                    "skiEqDistance": ski_dist,
+                    "skiEqAscent": ski_asc,
+                    "stravaSyncDays": int(strava_days),
+                }
+            )
+            settings_repo.update("coach-1", payload)
+            st.success("Réglages enregistrés.")
+
+    st.markdown("#### Moteur DuckDB + Parquet & Maintenance")
+    stats = api.store.storage_stats()
+    st.caption(
+        f"Base : `{api.config.duckdb_path.name}` ({stats['duckdb_mb']} Mo) · "
+        f"Parquet ZSTD ({stats['parquet_mb']} Mo) · Datasets : {', '.join(stats['parquet_datasets']) or 'aucun'}"
+    )
+    b1, b2, b3, b4 = st.columns(4)
+    engine = MetricsEngine(api)
+    if b1.button("Recalculer métriques manquantes", disabled=not athlete_id, use_container_width=True):
+        assert athlete_id is not None
+        ids = engine.recompute_missing(athlete_id)
+        st.success(f"{len(ids)} activité(s) recalculée(s).")
+    if b2.button("Tout recalculer", use_container_width=True):
+        with st.spinner("Recalcul global en cours..."):
+            engine.recompute_all(athlete_id=athlete_id)
+        st.success("Toutes les métriques ont été recalculées.")
+    if b3.button("Compacter Parquet ZSTD", use_container_width=True):
+        for ds in ("timeseries", "metrics_ts", "laps", "hr_zones", "speed_profil"):
+            api.store.compact_dataset_to_parquet(ds)
+        st.success("Datasets Parquet compactés.")
+    if b4.button("Exporter CSV portable", use_container_width=True):
+        export_dir = Path(api.config.data_dir) / "portable_export_csv"
+        res = api.store.export_to_csv(export_dir, include_timeseries=False)
+        st.success(f"{res['tables_exported']} tables exportées vers `{export_dir}` (sans secrets).")
+
+
+def render_settings_page(api: Any) -> None:
+    """Render core Settings page with module activation, data tools, and integration slots."""
+    st.title("Settings")
+    athlete_id = select_athlete(api, key="settings_athlete_id")
+
+    tab_mod, tab_data, tab_int = st.tabs(["🧩 Modules", "⚙️ Coach & Données", "🔌 Intégrations"])
+    with tab_mod:
+        _render_modules_tab(api)
+    with tab_data:
+        _render_coach_and_data_tab(api, athlete_id)
+    with tab_int:
+        contribs = api.registry.slots_for("settings.integrations")
+        if not contribs:
+            st.info("Aucun module d'intégration actif. Activez Strava ou Garmin dans l'onglet **Modules**.")
+        else:
+            render_slot_sections(api, "settings.integrations", {"athlete_id": athlete_id})
