@@ -2,7 +2,8 @@
 .env.*
 __pycache__/
 .pytest_cache/
-.streamlit/
+.streamlit/*
+!.streamlit/config.toml
 .vscode/
 .DS_Store
 .idea/
@@ -21,3 +22,6 @@ data/exp_perf_predictions/
 uv.lock
 requirements.lock.txt
 .cursor/mcp.json
+
+# Local portable exports
+RunningManager_portable_data_*.zip
