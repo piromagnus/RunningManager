@@ -8,7 +8,8 @@ Domain services for planning, analytics, metrics, and external integrations.
 |------|---------|
 | `planner_service.py` | Planning estimations (pace, distance, DistEq) |
 | `metrics_service.py` | Full metrics pipeline (activities, daily, weekly) |
-| `analytics_service.py` | Weekly/daily data loading, planned vs actual |
+| `analytics_service.py` | Weekly/daily data loading, planned vs actual, category breakdown |
+| `performance_analytics.py` | Reusable physiological/trail analytics helpers (PMC/REDI, HRR-duration envelope, GAP/Minetti, terrain segmentation, constant-HRR simulation) |
 | `interval_utils.py` | Interval step normalization and serialization |
 | `timeseries_service.py` | Activity timeseries loading + cached metrics |
 | `strava_service.py` | Strava OAuth, merge-safe sync, caching |

@@ -1,0 +1,1800 @@
+"""Copyright (C) 2025 Pierre Marrec
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Reusable performance and physiological analytics functions extracted from the
+trail performance research track (load/readiness PMC & REDI, HRR-duration
+endurance envelope, Minetti/GAP/altitude energy cost, terrain segmentation,
+GPS technicality, intra-activity TRIMP fatigue, and constant-HRR race
+simulation). Designed as pure computation helpers ready to feed future charts.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from typing import Iterable, Mapping, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+
+from utils.redi import compute_redi
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "ewma_from_tau",
+    "compute_ctl_atl_tsb",
+    "ctl_readiness_factor",
+    "compute_redi_load_features",
+    "attach_previous_daily_features",
+    "add_hr_reserve",
+    "estimate_hrr_duration_envelope",
+    "max_duration_for_hrr",
+    "estimate_hrr_duration_power_law",
+    "hrr_for_duration_power_law",
+    "max_duration_for_hrr_power_law",
+    "minetti_running_cost",
+    "gap_factor",
+    "trail_gap_multiplier",
+    "apply_trail_gap_multipliers",
+    "altitude_factor",
+    "speed_vs_hrr_curve",
+    "gps_technicality_index",
+    "prepare_raw_timeseries_for_segments",
+    "segment_timeseries",
+    "apply_segment_exclusion",
+    "terrain_family",
+    "route_segments_from_points",
+    "add_in_activity_trimp_features",
+    "linear_decay_factor",
+    "exponential_decay_factor",
+    "predict_hrr_trimp_segment_times",
+    "simulate_constant_hrr_route",
+    "sweep_constant_hrr_route",
+    "select_best_constant_hrr",
+]
+
+logger = logging.getLogger(__name__)
+MINETTI_RUNNING_FLAT_COST = 3.6
+MINETTI_GRADE_CLAMP = 0.75
+GRADE_OUTLIER_ABS_THRESHOLD = 1.0
+EARTH_RADIUS_M = 6_371_000.0
+SEGMENT_GRADE_SHARE_THRESHOLD = 0.03
+MIXED_CLIMB_DESCENT_MIN_SHARE = 0.25
+DEFAULT_STATIONARY_SPEED_KMH = 1.0
+DEFAULT_MIN_MEAN_SPEED_EQ_KMH = 3.0
+DEFAULT_MAX_STATIONARY_TIME_SHARE = 0.40
+DEFAULT_MAX_ABS_ALTITUDE_RATE_MPH = 120.0
+DEFAULT_GAP_STEEP_THRESHOLD = 0.15
+DEFAULT_GAP_SOFT_START = 0.04
+DEFAULT_GAP_CLIMB_SCALE = 1.0
+DEFAULT_GAP_DESCENT_SCALE = 1.0
+
+
+
+def _to_float(value: object, default: float = np.nan) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def minetti_running_cost(grade: float) -> float:
+    """Minetti running energy-cost polynomial clamped to the benchmark grade range."""
+    i = max(-MINETTI_GRADE_CLAMP, min(MINETTI_GRADE_CLAMP, _to_float(grade, 0.0)))
+    cost = 155.4 * i**5 - 30.4 * i**4 - 43.3 * i**3 + 46.3 * i**2 + 19.5 * i + 3.6
+    return max(0.1 * MINETTI_RUNNING_FLAT_COST, cost)
+
+
+def gap_factor(grade: float) -> float:
+    """Grade-adjustment cost factor with f_gap(0) = 1."""
+    return minetti_running_cost(grade) / MINETTI_RUNNING_FLAT_COST
+
+
+def trail_gap_multiplier(
+    grade: float,
+    *,
+    steep_threshold: float = DEFAULT_GAP_STEEP_THRESHOLD,
+    soft_start: float = DEFAULT_GAP_SOFT_START,
+    climb_scale: float = DEFAULT_GAP_CLIMB_SCALE,
+    descent_scale: float = DEFAULT_GAP_DESCENT_SCALE,
+) -> float:
+    """Asymmetric trail correction on top of Minetti running GAP.
+
+    Scales ramp from 1.0 at ``±soft_start`` to the full climb/descent scale at
+    ``±steep_threshold``, then stay constant beyond that. Defaults keep Minetti
+    unchanged (scales = 1.0).
+    """
+    g = _to_float(grade, 0.0)
+    thresh = abs(float(steep_threshold))
+    soft = max(0.0, min(abs(float(soft_start)), thresh - 1e-6))
+    climb = max(0.1, float(climb_scale))
+    descent = max(0.1, float(descent_scale))
+    if g >= soft:
+        if climb == 1.0:
+            return 1.0
+        span = max(thresh - soft, 1e-9)
+        t = min(1.0, max(0.0, (g - soft) / span))
+        return 1.0 + t * (climb - 1.0)
+    if g <= -soft:
+        if descent == 1.0:
+            return 1.0
+        span = max(thresh - soft, 1e-9)
+        t = min(1.0, max(0.0, (-g - soft) / span))
+        return 1.0 + t * (descent - 1.0)
+    return 1.0
+
+
+def apply_trail_gap_multipliers(
+    gap: np.ndarray | pd.Series,
+    grades: np.ndarray | pd.Series,
+    *,
+    steep_threshold: float = DEFAULT_GAP_STEEP_THRESHOLD,
+    soft_start: float = DEFAULT_GAP_SOFT_START,
+    climb_scale: float = DEFAULT_GAP_CLIMB_SCALE,
+    descent_scale: float = DEFAULT_GAP_DESCENT_SCALE,
+) -> np.ndarray:
+    """Element-wise trail GAP scaling for segment arrays."""
+    gap_arr = np.asarray(gap, dtype=float)
+    grade_arr = np.asarray(pd.to_numeric(pd.Series(grades), errors="coerce").fillna(0.0), dtype=float)
+    if gap_arr.shape != grade_arr.shape:
+        raise ValueError("gap and grades must have the same shape")
+    multipliers = np.array(
+        [
+            trail_gap_multiplier(
+                float(g),
+                steep_threshold=steep_threshold,
+                soft_start=soft_start,
+                climb_scale=climb_scale,
+                descent_scale=descent_scale,
+            )
+            for g in grade_arr
+        ],
+        dtype=float,
+    )
+    return np.clip(gap_arr * multipliers, 0.1, None)
+
+
+def altitude_factor(altitude_m: float) -> float:
+    """Altitude-VO2max correction from the Sensors trail digital-twin paper."""
+    altitude = max(0.0, _to_float(altitude_m, 0.0))
+    return max(0.1, 1.0 - 11.7e-9 * altitude**2 - 4.01e-6 * altitude)
+
+
+def linear_decay_factor(progress: float, mu: float) -> float:
+    """Within-race linear pacing-decay factor."""
+    s = max(0.0, min(1.0, _to_float(progress, 0.0)))
+    return max(0.1, 1.0 + float(mu) * s)
+
+
+def exponential_decay_factor(progress: float, decay_lambda: float) -> float:
+    """Within-race exponential pacing-decay factor."""
+    s = max(0.0, min(1.0, _to_float(progress, 0.0)))
+    return max(0.1, math.exp(float(decay_lambda) * s))
+
+
+def ewma_from_tau(values: Sequence[float], tau_days: float) -> np.ndarray:
+    """Compute an EWMA using a time constant expressed in days."""
+    if tau_days <= 0:
+        raise ValueError("tau_days must be positive")
+    alpha = 1.0 - math.exp(-1.0 / tau_days)
+    array = np.asarray(values, dtype=float)
+    result = np.full_like(array, np.nan, dtype=float)
+    valid = np.flatnonzero(np.isfinite(array))
+    if valid.size == 0:
+        return result
+    start = int(valid[0])
+    result[start] = float(array[start])
+    for idx in range(start + 1, array.size):
+        value = result[idx - 1] if not np.isfinite(array[idx]) else float(array[idx])
+        result[idx] = alpha * value + (1.0 - alpha) * result[idx - 1]
+    return result
+
+
+def compute_ctl_atl_tsb(
+    daily_df: pd.DataFrame,
+    load_col: str = "trimp",
+    ctl_tau_days: float = 42.0,
+    atl_tau_days: float = 7.0,
+) -> pd.DataFrame:
+    """Return daily CTL, ATL, and TSB from a load column."""
+    if daily_df.empty:
+        return pd.DataFrame(columns=["date", "load", "ctl", "atl", "tsb"])
+    working = daily_df.copy()
+    working["date"] = pd.to_datetime(working["date"], errors="coerce")
+    working = working.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+    values = pd.to_numeric(working.get(load_col), errors="coerce").fillna(0.0).to_numpy()
+    working["load"] = values
+    working["ctl"] = ewma_from_tau(values, ctl_tau_days)
+    working["atl"] = ewma_from_tau(values, atl_tau_days)
+    working["tsb"] = working["ctl"] - working["atl"]
+    return working[["date", "load", "ctl", "atl", "tsb"]]
+
+
+def ctl_readiness_factor(
+    ctl: float,
+    tsb: float,
+    ctl_reference: float,
+    ctl_weight: float = 0.05,
+    tsb_weight: float = 0.10,
+    min_factor: float = 0.90,
+    max_factor: float = 1.08,
+) -> float:
+    """Bounded paper-style readiness multiplier inferred from CTL and TSB.
+
+    The Sensors paper uses an f_CTL term based on 42-day CTL and race-day TSB, but it
+    does not publish a numeric formula. This helper keeps that assumption explicit.
+    """
+    reference = _to_float(ctl_reference, np.nan)
+    if not math.isfinite(reference) or reference <= 0.0:
+        return 1.0
+
+    ctl_value = _to_float(ctl, reference)
+    tsb_value = _to_float(tsb, 0.0)
+    relative_ctl = (ctl_value - reference) / reference
+    relative_tsb = tsb_value / reference
+    factor = 1.0 + float(ctl_weight) * relative_ctl + float(tsb_weight) * relative_tsb
+    return max(float(min_factor), min(float(max_factor), factor))
+
+
+def _weighted_mean(values: pd.Series, weights: pd.Series) -> float:
+    numeric = pd.to_numeric(values, errors="coerce")
+    numeric_weights = pd.to_numeric(weights, errors="coerce").fillna(0.0)
+    valid = numeric.notna() & (numeric_weights > 0)
+    if not valid.any():
+        return float(numeric.mean()) if numeric.notna().any() else np.nan
+    return float(np.average(numeric[valid], weights=numeric_weights[valid]))
+
+
+def _weighted_std(values: pd.Series, weights: pd.Series) -> float:
+    numeric = pd.to_numeric(values, errors="coerce")
+    numeric_weights = pd.to_numeric(weights, errors="coerce").fillna(0.0)
+    valid = numeric.notna() & (numeric_weights > 0)
+    if not valid.any():
+        return float(numeric.std(ddof=0)) if numeric.notna().any() else np.nan
+    mean = float(np.average(numeric[valid], weights=numeric_weights[valid]))
+    variance = float(np.average((numeric[valid] - mean) ** 2, weights=numeric_weights[valid]))
+    return math.sqrt(max(0.0, variance))
+
+
+def _gap_factors_for_segments(
+    segments_df: pd.DataFrame,
+    *,
+    steep_threshold: float = DEFAULT_GAP_STEEP_THRESHOLD,
+    soft_start: float = DEFAULT_GAP_SOFT_START,
+    climb_scale: float = DEFAULT_GAP_CLIMB_SCALE,
+    descent_scale: float = DEFAULT_GAP_DESCENT_SCALE,
+) -> pd.Series:
+    grades = pd.to_numeric(
+        segments_df.get("avgGrade", pd.Series(0.0, index=segments_df.index)),
+        errors="coerce",
+    ).fillna(0.0)
+    fallback = grades.map(gap_factor)
+    for col in ("gapFactorIntegrated", "gapFactor"):
+        if col in segments_df.columns:
+            gap_values = pd.to_numeric(segments_df[col], errors="coerce")
+            base = gap_values.where(gap_values > 0.0).fillna(fallback).clip(lower=0.1)
+            break
+    else:
+        base = fallback.clip(lower=0.1)
+    if climb_scale == 1.0 and descent_scale == 1.0:
+        return base
+    scaled = apply_trail_gap_multipliers(
+        base.to_numpy(dtype=float),
+        grades.to_numpy(dtype=float),
+        steep_threshold=steep_threshold,
+        soft_start=soft_start,
+        climb_scale=climb_scale,
+        descent_scale=descent_scale,
+    )
+    return pd.Series(scaled, index=segments_df.index)
+
+
+def gps_technicality_index(latitudes: Sequence[float], longitudes: Sequence[float]) -> float:
+    """Estimate route technicality from perpendicular GPS variance."""
+    coords = pd.DataFrame({"lat": latitudes, "lon": longitudes}).dropna()
+    if len(coords) < 3:
+        return 0.0
+
+    lat = np.radians(coords["lat"].to_numpy(dtype=float))
+    lon = np.radians(coords["lon"].to_numpy(dtype=float))
+    lat0 = float(lat[0])
+    lon0 = float(lon[0])
+    mean_lat = float(np.nanmean(lat))
+
+    x = EARTH_RADIUS_M * np.cos(mean_lat) * (lon - lon0)
+    y = EARTH_RADIUS_M * (lat - lat0)
+    points = np.column_stack([x, y])
+    direction = points[-1] - points[0]
+    norm = float(np.linalg.norm(direction))
+    if norm < 1.0:
+        return 0.0
+
+    rel = points - points[0]
+    residuals = np.abs(direction[0] * rel[:, 1] - direction[1] * rel[:, 0]) / norm
+    return float(max(0.0, min(1.0, np.nanstd(residuals) / 50.0)))
+
+
+def prepare_raw_timeseries_for_segments(
+    raw_df: pd.DataFrame,
+    max_speed_kmh: float = 40.0,
+    elevation_window: int = 30,
+    grade_window: int = 10,
+) -> pd.DataFrame:
+    """Prepare raw Strava/Garmin streams for distance-based segment aggregation.
+
+    This is intentionally narrower and faster than the app's full speed-profile pipeline.
+    It keeps the paper-relevant fields: cumulative distance/time, 30-s median elevation,
+    grade, HR, speed, and GPS coordinates.
+    """
+    if raw_df.empty or "lat" not in raw_df.columns or "lon" not in raw_df.columns:
+        return pd.DataFrame()
+
+    df = raw_df.copy()
+    df["lat"] = pd.to_numeric(df["lat"], errors="coerce")
+    df["lon"] = pd.to_numeric(df["lon"], errors="coerce")
+    df = df.dropna(subset=["lat", "lon"]).reset_index(drop=True)
+    if len(df) < 2:
+        return pd.DataFrame()
+
+    has_real_timestamps = False
+    if "timestamp" in df.columns:
+        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)
+        df = df.sort_values("timestamp", na_position="last").reset_index(drop=True)
+        duration = df["timestamp"].diff().dt.total_seconds()
+        duration = duration.fillna(0.0).clip(lower=0.0, upper=120.0)
+        has_real_timestamps = bool(df["timestamp"].notna().sum() > 1)
+    else:
+        duration = pd.Series(np.r_[0.0, np.ones(len(df) - 1)], index=df.index)
+
+    lat_rad = np.radians(df["lat"].to_numpy(dtype=float))
+    lon_rad = np.radians(df["lon"].to_numpy(dtype=float))
+    dlat = np.diff(lat_rad, prepend=lat_rad[0])
+    dlon = np.diff(lon_rad, prepend=lon_rad[0])
+    haversine_a = np.sin(dlat / 2.0) ** 2 + np.cos(lat_rad) * np.cos(
+        np.r_[lat_rad[0], lat_rad[:-1]]
+    ) * np.sin(dlon / 2.0) ** 2
+    step_distance_km = (
+        2.0 * EARTH_RADIUS_M * np.arcsin(np.sqrt(np.clip(haversine_a, 0.0, 1.0))) / 1000.0
+    )
+    step_distance_km[0] = 0.0
+
+    duration_values = duration.to_numpy(dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        step_speed_kmh = step_distance_km / duration_values * 3600.0
+    step_speed_kmh[~np.isfinite(step_speed_kmh)] = 0.0
+    if has_real_timestamps:
+        valid_speed = (step_speed_kmh <= max_speed_kmh) | (step_distance_km == 0.0)
+    else:
+        valid_speed = np.ones(len(step_distance_km), dtype=bool)
+    step_distance_km = np.where(valid_speed, step_distance_km, 0.0)
+    step_speed_kmh = np.where(valid_speed, step_speed_kmh, 0.0)
+
+    if "elevationM" in df.columns:
+        elevation = pd.to_numeric(df["elevationM"], errors="coerce").interpolate(
+            limit_direction="both"
+        )
+    else:
+        elevation = pd.Series(np.nan, index=df.index)
+    smoothed_elevation = elevation.rolling(
+        window=max(1, int(elevation_window)),
+        min_periods=1,
+        center=True,
+    ).median()
+    elevation_difference = smoothed_elevation.diff().fillna(0.0)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        grade = elevation_difference.to_numpy(dtype=float) / (step_distance_km * 1000.0)
+    grade[~np.isfinite(grade)] = np.nan
+    grade[np.abs(grade) > GRADE_OUTLIER_ABS_THRESHOLD] = np.nan
+    grade = (
+        pd.Series(grade)
+        .interpolate(method="linear", limit_direction="both")
+        .fillna(0.0)
+        .to_numpy(dtype=float)
+    )
+    grade = np.clip(grade, -MINETTI_GRADE_CLAMP, MINETTI_GRADE_CLAMP)
+    grade[~np.isfinite(grade)] = 0.0
+    grade_smooth = (
+        pd.Series(grade)
+        .rolling(window=max(1, int(grade_window)), min_periods=1, center=True)
+        .median()
+        .to_numpy(dtype=float)
+    )
+
+    prepared = pd.DataFrame(
+        {
+            "lat": df["lat"].to_numpy(dtype=float),
+            "lon": df["lon"].to_numpy(dtype=float),
+            "distance": step_distance_km,
+            "cumulated_distance": np.cumsum(step_distance_km),
+            "cumulated_duration_seconds": np.cumsum(duration_values),
+            "elevationM_ma_5": smoothed_elevation.to_numpy(dtype=float),
+            "elevation_difference": elevation_difference.to_numpy(dtype=float),
+            "grade_ma_10": grade_smooth,
+            "speed_km_h": step_speed_kmh,
+        }
+    )
+    if "hr" in df.columns:
+        prepared["hr"] = pd.to_numeric(df["hr"], errors="coerce")
+    elif "hr_smooth" in df.columns:
+        prepared["hr_smooth"] = pd.to_numeric(df["hr_smooth"], errors="coerce")
+    if "paceKmh" in df.columns:
+        prepared["paceKmh"] = pd.to_numeric(df["paceKmh"], errors="coerce")
+
+    return prepared[prepared["cumulated_distance"] > 0].reset_index(drop=True)
+
+
+def segment_timeseries(
+    ts_df: pd.DataFrame,
+    segment_km: float = 1.0,
+    hr_rest: Optional[float] = None,
+    hr_max: Optional[float] = None,
+    min_distance_km: float = 0.05,
+) -> pd.DataFrame:
+    """Aggregate a processed activity timeseries into distance-based segments."""
+    if ts_df.empty or "cumulated_distance" not in ts_df.columns:
+        return pd.DataFrame()
+
+    df = ts_df.copy()
+    df["cumulated_distance"] = pd.to_numeric(df["cumulated_distance"], errors="coerce")
+    df = df.dropna(subset=["cumulated_distance"]).sort_values("cumulated_distance")
+    df = df.reset_index(drop=True)
+    if df.empty:
+        return pd.DataFrame()
+
+    if "cumulated_duration_seconds" in df.columns:
+        df["cumulated_duration_seconds"] = pd.to_numeric(
+            df["cumulated_duration_seconds"], errors="coerce"
+        )
+    else:
+        df["cumulated_duration_seconds"] = np.arange(len(df), dtype=float)
+
+    df["prev_distance"] = df["cumulated_distance"].shift(fill_value=0.0)
+    df["prev_duration"] = df["cumulated_duration_seconds"].shift(fill_value=0.0)
+    df["delta_km"] = (df["cumulated_distance"] - df["prev_distance"]).clip(lower=0.0)
+    df["delta_time_sec"] = (df["cumulated_duration_seconds"] - df["prev_duration"]).clip(
+        lower=0.0
+    )
+    if "elevationM_ma_5" in df.columns:
+        elevation_col = "elevationM_ma_5"
+    elif "elevationM" in df.columns:
+        elevation_col = "elevationM"
+    else:
+        elevation_col = ""
+        df["elevation_difference"] = 0.0
+
+    if elevation_col:
+        df[elevation_col] = pd.to_numeric(df[elevation_col], errors="coerce")
+        df["elevation_difference"] = df[elevation_col].diff().fillna(0.0)
+
+    # Keep zero-distance rows so device-open / aid-station dwell time is attributed to
+    # the current distance segment instead of being dropped before aggregation.
+    if df["delta_km"].gt(0).sum() == 0:
+        return pd.DataFrame()
+
+    total_distance = float(df["cumulated_distance"].max())
+    df["segmentIndex"] = np.floor(df["prev_distance"] / max(float(segment_km), 1e-9)).astype(int)
+
+    rows: list[dict[str, object]] = []
+    for seg_idx, seg_df in df.groupby("segmentIndex", sort=True):
+        moving_df = seg_df[seg_df["delta_km"] > 0]
+        distance_km = float(moving_df["delta_km"].sum()) if not moving_df.empty else 0.0
+        if distance_km < min_distance_km:
+            continue
+        time_sec = float(seg_df["delta_time_sec"].sum())
+        elev_source = moving_df if not moving_df.empty else seg_df
+        elev_diff = pd.to_numeric(elev_source["elevation_difference"], errors="coerce").fillna(0.0)
+        gain_m = float(elev_diff.clip(lower=0.0).sum())
+        loss_m = float((-elev_diff.clip(upper=0.0)).sum())
+        start_km = float(seg_df["prev_distance"].min())
+        end_km = float(seg_df["cumulated_distance"].max())
+        progress = (start_km + end_km) / max(2.0 * total_distance, 1e-9)
+        grade_col = "grade_ma_10" if "grade_ma_10" in elev_source.columns else None
+        net_grade = (gain_m - loss_m) / (distance_km * 1000.0) if distance_km > 0 else np.nan
+        grade_weights = pd.to_numeric(elev_source["delta_km"], errors="coerce").fillna(0.0)
+        if grade_col:
+            local_grade = pd.to_numeric(elev_source[grade_col], errors="coerce")
+            local_grade = local_grade.mask(local_grade.abs() > GRADE_OUTLIER_ABS_THRESHOLD)
+            local_grade = local_grade.interpolate(method="linear", limit_direction="both")
+            avg_grade = _weighted_mean(local_grade, grade_weights)
+        else:
+            local_grade = pd.Series(np.nan, index=elev_source.index)
+            avg_grade = np.nan
+        fallback_grade = avg_grade if pd.notna(avg_grade) else net_grade
+        local_grade = local_grade.fillna(fallback_grade if pd.notna(fallback_grade) else 0.0)
+        local_grade = local_grade.clip(-MINETTI_GRADE_CLAMP, MINETTI_GRADE_CLAMP)
+        gap_integrated = _weighted_mean(local_grade.map(gap_factor), grade_weights)
+        gap_avg_grade = gap_factor(fallback_grade if pd.notna(fallback_grade) else 0.0)
+        abs_grade_mean = _weighted_mean(local_grade.abs(), grade_weights)
+        grade_std = _weighted_std(local_grade, grade_weights)
+        climb_mask = local_grade > SEGMENT_GRADE_SHARE_THRESHOLD
+        descent_mask = local_grade < -SEGMENT_GRADE_SHARE_THRESHOLD
+        climb_distance = float(grade_weights[climb_mask].sum())
+        descent_distance = float(grade_weights[descent_mask].sum())
+        flat_distance = max(0.0, distance_km - climb_distance - descent_distance)
+        climb_share = climb_distance / distance_km if distance_km > 0 else np.nan
+        descent_share = descent_distance / distance_km if distance_km > 0 else np.nan
+        flat_share = flat_distance / distance_km if distance_km > 0 else np.nan
+        grade_sign = np.where(climb_mask, 1, np.where(descent_mask, -1, 0))
+        grade_sign = grade_sign[grade_sign != 0]
+        grade_switch_count = int(np.sum(grade_sign[1:] != grade_sign[:-1])) if len(grade_sign) > 1 else 0
+        is_mixed_climb_descent = bool(
+            climb_share >= MIXED_CLIMB_DESCENT_MIN_SHARE
+            and descent_share >= MIXED_CLIMB_DESCENT_MIN_SHARE
+        )
+        segment_terrain = (
+            "mixed_climb_descent"
+            if is_mixed_climb_descent
+            else terrain_family(fallback_grade if pd.notna(fallback_grade) else 0.0)
+        )
+
+        mean_altitude = (
+            _weighted_mean(elev_source[elevation_col], elev_source["delta_km"]) if elevation_col else np.nan
+        )
+        hr_series = None
+        if "hr" in seg_df.columns:
+            hr_series = pd.to_numeric(seg_df["hr"], errors="coerce")
+        elif "hr_smooth" in seg_df.columns:
+            hr_series = pd.to_numeric(seg_df["hr_smooth"], errors="coerce")
+        hr_sample_count = int(len(seg_df))
+        hr_valid_sample_count = int(hr_series.notna().sum()) if hr_series is not None else 0
+        hr_valid_share = (
+            float(hr_valid_sample_count) / float(hr_sample_count) if hr_sample_count > 0 else np.nan
+        )
+        mean_hr = (
+            _weighted_mean(hr_series, seg_df["delta_time_sec"]) if hr_series is not None else np.nan
+        )
+
+        mean_hr_reserve = np.nan
+        if hr_rest is not None and hr_max is not None and hr_max > hr_rest and pd.notna(mean_hr):
+            mean_hr_reserve = max(0.0, min(1.2, (mean_hr - hr_rest) / (hr_max - hr_rest)))
+
+        if "speed_km_h" in seg_df.columns:
+            mean_speed = _weighted_mean(seg_df["speed_km_h"], seg_df["delta_time_sec"])
+        elif "paceKmh" in seg_df.columns:
+            mean_speed = _weighted_mean(seg_df["paceKmh"], seg_df["delta_time_sec"])
+        else:
+            mean_speed = distance_km / time_sec * 3600.0 if time_sec > 0 else np.nan
+
+        if "speedeq_smooth" in seg_df.columns:
+            mean_speed_eq = _weighted_mean(seg_df["speedeq_smooth"], seg_df["delta_time_sec"])
+        elif "speed_eq_km_h" in seg_df.columns:
+            mean_speed_eq = _weighted_mean(seg_df["speed_eq_km_h"], seg_df["delta_time_sec"])
+        else:
+            mean_speed_eq = mean_speed
+
+        delta_time = pd.to_numeric(seg_df["delta_time_sec"], errors="coerce").fillna(0.0)
+        delta_km = pd.to_numeric(seg_df["delta_km"], errors="coerce").fillna(0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            instant_speed = np.where(delta_time > 0.0, delta_km / delta_time * 3600.0, 0.0)
+        stationary_mask = (delta_km <= 0.0) | (instant_speed < DEFAULT_STATIONARY_SPEED_KMH)
+        stationary_time_sec = float(delta_time.to_numpy(dtype=float)[stationary_mask].sum())
+        stationary_time_share = stationary_time_sec / time_sec if time_sec > 0 else 0.0
+        # Moving clock for Stage 3 fit: strip device-open / aid-station dwell.
+        actual_moving_time_sec = max(0.0, time_sec - stationary_time_sec)
+
+        # Altitude-over-time flatness (full segment clock, including dwell).
+        # Distinct from avgGrade / netGrade which are altitude-over-distance.
+        full_elev_diff = pd.to_numeric(seg_df["elevation_difference"], errors="coerce").fillna(0.0)
+        full_gain_m = float(full_elev_diff.clip(lower=0.0).sum())
+        full_loss_m = float((-full_elev_diff.clip(upper=0.0)).sum())
+        abs_altitude_rate_mph = (
+            (full_gain_m + full_loss_m) / time_sec * 3600.0 if time_sec > 0 else np.nan
+        )
+        net_altitude_rate_mph = (
+            (full_gain_m - full_loss_m) / time_sec * 3600.0 if time_sec > 0 else np.nan
+        )
+
+        technicality = 0.0
+        if "lat" in elev_source.columns and "lon" in elev_source.columns:
+            technicality = gps_technicality_index(elev_source["lat"], elev_source["lon"])
+
+        rows.append(
+            {
+                "segmentIndex": int(seg_idx),
+                "startKm": start_km,
+                "endKm": end_km,
+                "distanceKm": distance_km,
+                "actualTimeSec": time_sec,
+                "elevGainM": gain_m,
+                "elevLossM": loss_m,
+                "netElevM": gain_m - loss_m,
+                "meanAltitudeM": mean_altitude,
+                "avgGrade": avg_grade if pd.notna(avg_grade) else net_grade,
+                "netGrade": net_grade,
+                "gapFactorIntegrated": gap_integrated,
+                "gapFactorAvgGrade": gap_avg_grade,
+                "absGradeMean": abs_grade_mean,
+                "gradeStd": grade_std,
+                "climbDistanceKm": climb_distance,
+                "descentDistanceKm": descent_distance,
+                "flatDistanceKm": flat_distance,
+                "climbShare": climb_share,
+                "descentShare": descent_share,
+                "flatShare": flat_share,
+                "gradeSwitchCount": grade_switch_count,
+                "isMixedClimbDescent": is_mixed_climb_descent,
+                "terrainFamily": segment_terrain,
+                "technicalityGps": technicality,
+                "meanHr": mean_hr,
+                "meanHrReserve": mean_hr_reserve,
+                "hrSampleCount": hr_sample_count,
+                "hrValidSampleCount": hr_valid_sample_count,
+                "hrValidShare": hr_valid_share,
+                "meanSpeedKmh": mean_speed,
+                "meanSpeedEqKmh": mean_speed_eq,
+                "stationaryTimeShare": stationary_time_share,
+                "stationaryTimeSec": stationary_time_sec,
+                "actualMovingTimeSec": actual_moving_time_sec,
+                "absAltitudeRateMph": abs_altitude_rate_mph,
+                "netAltitudeRateMph": net_altitude_rate_mph,
+                "progress": progress,
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def apply_segment_exclusion(
+    segments_df: pd.DataFrame,
+    *,
+    enabled: bool = True,
+    min_mean_speed_eq_kmh: float = DEFAULT_MIN_MEAN_SPEED_EQ_KMH,
+    max_stationary_time_share: float = DEFAULT_MAX_STATIONARY_TIME_SHARE,
+    stationary_speed_kmh: float = DEFAULT_STATIONARY_SPEED_KMH,
+    max_abs_altitude_rate_mph: float = DEFAULT_MAX_ABS_ALTITUDE_RATE_MPH,
+    max_abs_grade: Optional[float] = None,
+    min_mean_speed_kmh: Optional[float] = None,
+) -> pd.DataFrame:
+    """Flag immobile segments that are flat on the altitude–time profile.
+
+    A segment is excluded only when **all** of the following hold:
+    - altitude-over-time is flat / almost flat
+      (``absAltitudeRateMph <= max_abs_altitude_rate_mph``, gross |Δelev|/hour)
+    - AND there is immobility evidence: low grade-adjusted ``meanSpeedEqKmh``
+      and/or high ``stationaryTimeShare`` (device-open / aid-station dwell)
+
+    Distance-based grade (``avgGrade``) is intentionally not used: a slow climb can
+    look mild per km while rising clearly on the altitude–time chart. Excluded
+    segments remain in the frame for full-race evaluation.
+    """
+    if segments_df.empty:
+        return segments_df.copy()
+
+    # Backward-compatible alias from earlier raw-speed configs.
+    if min_mean_speed_kmh is not None:
+        logger.warning(
+            "apply_segment_exclusion: min_mean_speed_kmh is deprecated; "
+            "using it as min_mean_speed_eq_kmh (grade-adjusted)"
+        )
+        min_mean_speed_eq_kmh = float(min_mean_speed_kmh)
+
+    if max_abs_grade is not None:
+        logger.warning(
+            "apply_segment_exclusion: max_abs_grade is deprecated; "
+            "flatness uses absAltitudeRateMph (altitude over time), not avgGrade. "
+            "Ignoring max_abs_grade=%s; using max_abs_altitude_rate_mph=%s",
+            max_abs_grade,
+            max_abs_altitude_rate_mph,
+        )
+
+    out = segments_df.copy()
+    speed_eq = pd.to_numeric(out.get("meanSpeedEqKmh"), errors="coerce")
+    if speed_eq.isna().all():
+        raw_speed = pd.to_numeric(out.get("meanSpeedKmh"), errors="coerce")
+        if not raw_speed.isna().all():
+            logger.warning(
+                "apply_segment_exclusion: meanSpeedEqKmh missing; "
+                "falling back to meanSpeedKmh (steep climbs may be over-excluded)"
+            )
+            speed_eq = raw_speed
+            out["meanSpeedEqKmh"] = speed_eq
+        elif {"distanceKm", "actualTimeSec"}.issubset(out.columns):
+            logger.warning(
+                "apply_segment_exclusion: speed columns missing; "
+                "falling back to distance/time speed"
+            )
+            distance = pd.to_numeric(out["distanceKm"], errors="coerce")
+            time_sec = pd.to_numeric(out["actualTimeSec"], errors="coerce")
+            speed_eq = pd.Series(
+                np.where(
+                    (time_sec > 0) & np.isfinite(distance) & np.isfinite(time_sec),
+                    distance / time_sec * 3600.0,
+                    np.nan,
+                ),
+                index=out.index,
+            )
+            out["meanSpeedEqKmh"] = speed_eq
+        else:
+            speed_eq = pd.Series(np.nan, index=out.index)
+
+    if "stationaryTimeShare" in out.columns:
+        stationary_share = pd.to_numeric(out["stationaryTimeShare"], errors="coerce")
+    else:
+        logger.warning(
+            "apply_segment_exclusion: stationaryTimeShare missing; "
+            "falling back to speed-eq only"
+        )
+        stationary_share = pd.Series(0.0, index=out.index)
+        out["stationaryTimeShare"] = stationary_share
+
+    if "absAltitudeRateMph" in out.columns:
+        altitude_rate = pd.to_numeric(out["absAltitudeRateMph"], errors="coerce")
+    elif {"elevGainM", "elevLossM", "actualTimeSec"}.issubset(out.columns):
+        logger.warning(
+            "apply_segment_exclusion: absAltitudeRateMph missing; "
+            "falling back to (elevGainM+elevLossM)/actualTimeSec"
+        )
+        gain = pd.to_numeric(out["elevGainM"], errors="coerce").fillna(0.0)
+        loss = pd.to_numeric(out["elevLossM"], errors="coerce").fillna(0.0)
+        time_sec = pd.to_numeric(out["actualTimeSec"], errors="coerce")
+        altitude_rate = pd.Series(
+            np.where(
+                (time_sec > 0) & np.isfinite(time_sec),
+                (gain + loss) / time_sec * 3600.0,
+                np.nan,
+            ),
+            index=out.index,
+        )
+        out["absAltitudeRateMph"] = altitude_rate
+    else:
+        logger.warning(
+            "apply_segment_exclusion: altitude-rate columns missing; "
+            "falling back to treating all segments as flat on altitude–time"
+        )
+        altitude_rate = pd.Series(0.0, index=out.index)
+        out["absAltitudeRateMph"] = altitude_rate
+
+    reasons: list[str] = []
+    eligible: list[bool] = []
+    for idx in out.index:
+        reason_parts: list[str] = []
+        speed_val = speed_eq.loc[idx]
+        share_val = stationary_share.loc[idx]
+        rate_val = altitude_rate.loc[idx]
+        if enabled:
+            near_flat_time = pd.notna(rate_val) and float(rate_val) <= float(
+                max_abs_altitude_rate_mph
+            )
+            low_speed = pd.notna(speed_val) and float(speed_val) < float(min_mean_speed_eq_kmh)
+            high_share = pd.notna(share_val) and float(share_val) > float(max_stationary_time_share)
+            # Immobile only when altitude-over-time profile is flat / almost flat.
+            if near_flat_time and (low_speed or high_share):
+                reason_parts.append("near_flat_altitude_time")
+                if low_speed:
+                    reason_parts.append("low_mean_speed_eq")
+                if high_share:
+                    reason_parts.append("high_stationary_share")
+        eligible.append(not reason_parts)
+        reasons.append("|".join(reason_parts))
+
+    out["isFitEligible"] = eligible if enabled else [True] * len(out)
+    out["exclusionReason"] = reasons if enabled else [""] * len(out)
+    out.attrs["segment_exclusion"] = {
+        "enabled": bool(enabled),
+        "min_mean_speed_eq_kmh": float(min_mean_speed_eq_kmh),
+        "max_stationary_time_share": float(max_stationary_time_share),
+        "stationary_speed_kmh": float(stationary_speed_kmh),
+        "max_abs_altitude_rate_mph": float(max_abs_altitude_rate_mph),
+        "excluded_count": int((~pd.Series(out["isFitEligible"])).sum()) if enabled else 0,
+    }
+    return out
+
+
+def route_segments_from_points(
+    route_df: pd.DataFrame,
+    segment_km: float = 1.0,
+    min_distance_km: float = 0.05,
+) -> pd.DataFrame:
+    """Build distance/elevation route segments from GPX-like points.
+
+    The input is a planned route, not an observed activity. Any pseudo duration generated
+    during preprocessing is therefore removed from the returned segment table.
+    """
+    route_points = route_df.drop(columns=["timestamp"], errors="ignore")
+    prepared = prepare_raw_timeseries_for_segments(route_points)
+    segments = segment_timeseries(
+        prepared,
+        segment_km=segment_km,
+        min_distance_km=min_distance_km,
+    )
+    if segments.empty:
+        return segments
+    result = segments.copy()
+    result["activityId"] = "route"
+    result["actualTimeSec"] = np.nan
+    result["meanHrReserve"] = np.nan
+    result["meanHr"] = np.nan
+    result["meanSpeedKmh"] = np.nan
+    result["meanSpeedEqKmh"] = np.nan
+    return result
+
+
+def add_hr_reserve(
+    df: pd.DataFrame,
+    avg_hr_col: str = "avgHr",
+    hr_rest: float = 60.0,
+    hr_max: float = 190.0,
+) -> pd.DataFrame:
+    """Add an HR reserve ratio column without dropping submaximal observations."""
+    result = df.copy()
+    avg_hr = pd.to_numeric(
+        result.get(avg_hr_col, pd.Series(np.nan, index=result.index)), errors="coerce"
+    )
+    if hr_max <= hr_rest:
+        result["hrReserveRatio"] = np.nan
+        return result
+    result["hrReserveRatio"] = ((avg_hr - hr_rest) / (hr_max - hr_rest)).clip(lower=0.0, upper=1.2)
+    return result
+
+
+def estimate_hrr_duration_envelope(
+    activities_df: pd.DataFrame,
+    hrr_col: str = "hrReserveRatio",
+    avg_hr_col: str = "avgHr",
+    duration_col: Optional[str] = None,
+    category_col: str = "category",
+    categories: Optional[Sequence[str]] = ("RUN", "TRAIL_RUN"),
+    hr_rest: Optional[float] = None,
+    hr_max: Optional[float] = None,
+    hrr_min: float = 0.30,
+    hrr_max: float = 0.95,
+    bin_width: float = 0.05,
+    min_duration_sec: float = 300.0,
+) -> pd.DataFrame:
+    """Estimate the observed sustainable-duration envelope by activity HRR range.
+
+    This is an empirical guardrail for constant-HRR race planning. It reports the maximum
+    observed duration in each average-HRR band, not a physiological time-to-exhaustion
+    estimate.
+    """
+    columns = [
+        "hrrLower",
+        "hrrUpper",
+        "hrrMid",
+        "hrrRange",
+        "activityCount",
+        "maxDurationSec",
+        "p90DurationSec",
+        "medianDurationSec",
+        "maxDurationMin",
+    ]
+    if activities_df.empty:
+        return pd.DataFrame(columns=columns)
+
+    working = activities_df.copy()
+    if duration_col is None:
+        duration_col = "timeSec" if "timeSec" in working.columns else "movingSec"
+    if duration_col not in working.columns:
+        return pd.DataFrame(columns=columns)
+
+    if hrr_col not in working.columns:
+        if avg_hr_col not in working.columns or hr_rest is None or hr_max is None:
+            return pd.DataFrame(columns=columns)
+        working = add_hr_reserve(
+            working,
+            avg_hr_col=avg_hr_col,
+            hr_rest=float(hr_rest),
+            hr_max=float(hr_max),
+        )
+
+    if categories is not None and category_col in working.columns:
+        allowed = {str(value).upper() for value in categories}
+        category = working[category_col].astype(str).str.upper()
+        working = working[category.isin(allowed)].copy()
+
+    working["_hrr"] = pd.to_numeric(working[hrr_col], errors="coerce")
+    working["_duration"] = pd.to_numeric(working[duration_col], errors="coerce")
+    working = working[
+        working["_hrr"].notna()
+        & working["_duration"].notna()
+        & (working["_duration"] >= float(min_duration_sec))
+    ].copy()
+
+    if bin_width <= 0:
+        raise ValueError("bin_width must be positive")
+    lower = float(hrr_min)
+    upper = float(hrr_max)
+    if upper <= lower:
+        raise ValueError("hrr_max must be greater than hrr_min")
+
+    edges = np.arange(lower, upper + bin_width * 0.5, float(bin_width))
+    if edges[-1] < upper:
+        edges = np.r_[edges, upper]
+    intervals = pd.IntervalIndex.from_breaks(edges, closed="left")
+
+    rows: list[dict[str, object]] = []
+    for interval in intervals:
+        subset = working[(working["_hrr"] >= interval.left) & (working["_hrr"] < interval.right)]
+        durations = subset["_duration"]
+        count = int(len(subset))
+        max_duration = float(durations.max()) if count else np.nan
+        p90_duration = float(durations.quantile(0.90)) if count else np.nan
+        median_duration = float(durations.median()) if count else np.nan
+        rows.append(
+            {
+                "hrrLower": float(interval.left),
+                "hrrUpper": float(interval.right),
+                "hrrMid": float((interval.left + interval.right) / 2.0),
+                "hrrRange": f"{interval.left:.2f}-{interval.right:.2f}",
+                "activityCount": count,
+                "maxDurationSec": max_duration,
+                "p90DurationSec": p90_duration,
+                "medianDurationSec": median_duration,
+                "maxDurationMin": max_duration / 60.0 if math.isfinite(max_duration) else np.nan,
+            }
+        )
+    return pd.DataFrame(rows, columns=columns)
+
+
+def max_duration_for_hrr(
+    hrr: float,
+    envelope_df: pd.DataFrame,
+    duration_col: str = "maxDurationSec",
+) -> float:
+    """Return the observed max duration for the HRR band containing ``hrr``."""
+    if envelope_df.empty or duration_col not in envelope_df.columns:
+        return np.nan
+    value = _to_float(hrr, np.nan)
+    if not math.isfinite(value):
+        return np.nan
+    required = {"hrrLower", "hrrUpper"}
+    if not required.issubset(envelope_df.columns):
+        return np.nan
+    lower = pd.to_numeric(envelope_df["hrrLower"], errors="coerce")
+    upper = pd.to_numeric(envelope_df["hrrUpper"], errors="coerce")
+    duration = pd.to_numeric(envelope_df[duration_col], errors="coerce")
+    mask = (lower <= value) & (value < upper) & duration.notna()
+    if not mask.any():
+        return np.nan
+    return float(duration[mask].iloc[0])
+
+
+def estimate_hrr_duration_power_law(
+    activities_df: pd.DataFrame,
+    duration_windows_min: Sequence[float],
+    hrr_col: str = "hrReserveRatio",
+    avg_hr_col: str = "avgHr",
+    duration_col: Optional[str] = None,
+    category_col: str = "category",
+    categories: Optional[Sequence[str]] = ("RUN", "TRAIL_RUN"),
+    hr_rest: Optional[float] = None,
+    hr_max: Optional[float] = None,
+    hrr_min: float = 0.30,
+    hrr_max: float = 0.98,
+    min_duration_sec: float = 300.0,
+    target_stat: str = "max",
+    target_quantile: float = 0.90,
+    min_activity_count: int = 2,
+    fit_weight_mode: str = "performance",
+    fit_weight_power: float = 4.0,
+) -> tuple[Mapping[str, object], pd.DataFrame]:
+    """Fit a monotone power law for sustainable average HRR over duration.
+
+    The fitted frontier is based on representative duration windows. For a window
+    ``T``, the target HRR is computed from activities lasting at least ``T``;
+    targets are made non-increasing before fitting ``HRR = a * hours**b``.
+    """
+    columns = [
+        "durationMin",
+        "durationHours",
+        "activityCount",
+        "maxObservedHrr",
+        "quantileObservedHrr",
+        "targetHrrRaw",
+        "targetHrr",
+        "fittedHrr",
+        "residualHrr",
+        "fitWeight",
+        "usedForFit",
+        "isExtrapolated",
+    ]
+    empty_windows = pd.DataFrame(columns=columns)
+    target_mode = str(target_stat).strip().lower()
+    if target_mode not in {"max", "quantile"}:
+        raise ValueError("target_stat must be 'max' or 'quantile'")
+    quantile = float(target_quantile)
+    if not 0.0 < quantile <= 1.0:
+        raise ValueError("target_quantile must be in (0, 1]")
+    if not duration_windows_min:
+        raise ValueError("duration_windows_min must not be empty")
+    windows = sorted({float(value) for value in duration_windows_min if float(value) > 0.0})
+    if not windows:
+        raise ValueError("duration_windows_min must contain positive values")
+    if hrr_max <= hrr_min:
+        raise ValueError("hrr_max must be greater than hrr_min")
+    weight_mode = str(fit_weight_mode).strip().lower()
+    if weight_mode not in {"uniform", "performance"}:
+        raise ValueError("fit_weight_mode must be 'uniform' or 'performance'")
+    weight_power = max(0.0, float(fit_weight_power))
+
+    base_params: dict[str, object] = {
+        "model": "hrr_duration_power_law",
+        "formula": "HRR(T_hours) = coefficient * T_hours ** exponent",
+        "coefficient": np.nan,
+        "exponent": np.nan,
+        "r2Log": np.nan,
+        "weightedR2Log": np.nan,
+        "maeHrr": np.nan,
+        "weightedMaeHrr": np.nan,
+        "targetStatistic": target_mode,
+        "targetQuantile": quantile if target_mode == "quantile" else np.nan,
+        "minActivityCount": int(min_activity_count),
+        "fitWeightMode": weight_mode,
+        "fitWeightPower": weight_power,
+        "fitWindowCount": 0,
+        "hrrMin": float(hrr_min),
+        "hrrMax": float(hrr_max),
+        "minWindowSec": float(min(windows) * 60.0),
+        "maxWindowSec": float(max(windows) * 60.0),
+        "observedMinDurationSec": np.nan,
+        "observedMaxDurationSec": np.nan,
+    }
+    if activities_df.empty:
+        return base_params, empty_windows
+
+    working = activities_df.copy()
+    if duration_col is None:
+        duration_col = "timeSec" if "timeSec" in working.columns else "movingSec"
+    if duration_col not in working.columns:
+        return base_params, empty_windows
+
+    if hrr_col not in working.columns:
+        if avg_hr_col not in working.columns or hr_rest is None or hr_max is None:
+            return base_params, empty_windows
+        working = add_hr_reserve(
+            working,
+            avg_hr_col=avg_hr_col,
+            hr_rest=float(hr_rest),
+            hr_max=float(hr_max),
+        )
+
+    if categories is not None and category_col in working.columns:
+        allowed = {str(value).upper() for value in categories}
+        category = working[category_col].astype(str).str.upper()
+        working = working[category.isin(allowed)].copy()
+
+    working["_hrr"] = pd.to_numeric(working[hrr_col], errors="coerce")
+    working["_duration"] = pd.to_numeric(working[duration_col], errors="coerce")
+    working = working[
+        working["_hrr"].notna()
+        & working["_duration"].notna()
+        & working["_hrr"].between(float(hrr_min), float(hrr_max), inclusive="both")
+        & (working["_duration"] >= float(min_duration_sec))
+    ].copy()
+    if working.empty:
+        return base_params, empty_windows
+
+    rows: list[dict[str, object]] = []
+    for duration_min in windows:
+        duration_sec = duration_min * 60.0
+        subset = working[working["_duration"] >= duration_sec]
+        count = int(len(subset))
+        hrr_values = subset["_hrr"]
+        max_hrr = float(hrr_values.max()) if count else np.nan
+        quantile_hrr = float(hrr_values.quantile(quantile)) if count else np.nan
+        target_raw = max_hrr if target_mode == "max" else quantile_hrr
+        rows.append(
+            {
+                "durationMin": float(duration_min),
+                "durationHours": float(duration_min / 60.0),
+                "activityCount": count,
+                "maxObservedHrr": max_hrr,
+                "quantileObservedHrr": quantile_hrr,
+                "targetHrrRaw": target_raw,
+            }
+        )
+
+    windows_df = pd.DataFrame(rows)
+    finite_target = pd.to_numeric(windows_df["targetHrrRaw"], errors="coerce")
+    monotone_targets: list[float] = []
+    running_min = np.inf
+    for value in finite_target:
+        if math.isfinite(float(value)):
+            running_min = min(running_min, float(value))
+            monotone_targets.append(running_min)
+        else:
+            monotone_targets.append(np.nan)
+    windows_df["targetHrr"] = monotone_targets
+
+    enough_count = pd.to_numeric(windows_df["activityCount"], errors="coerce").fillna(0)
+    fit_mask = (
+        windows_df["targetHrr"].notna()
+        & windows_df["durationHours"].gt(0)
+        & (enough_count >= max(1, int(min_activity_count)))
+    )
+    if int(fit_mask.sum()) < 2:
+        fit_mask = windows_df["targetHrr"].notna() & windows_df["durationHours"].gt(0)
+    target_for_weights = pd.to_numeric(windows_df["targetHrr"], errors="coerce")
+    fit_weights = pd.Series(np.nan, index=windows_df.index, dtype=float)
+    if fit_mask.any():
+        if weight_mode == "performance":
+            max_target = float(target_for_weights[fit_mask].max())
+            if math.isfinite(max_target) and max_target > 0.0:
+                raw_weights = np.power(
+                    np.clip(target_for_weights / max_target, 1e-9, None),
+                    weight_power,
+                )
+            else:
+                raw_weights = pd.Series(1.0, index=windows_df.index)
+        else:
+            raw_weights = pd.Series(1.0, index=windows_df.index)
+        fit_weights.loc[target_for_weights.notna()] = raw_weights[target_for_weights.notna()]
+    windows_df["fitWeight"] = fit_weights
+    fit_df = windows_df[fit_mask].copy()
+
+    coefficient = np.nan
+    exponent = np.nan
+    r2_log = np.nan
+    weighted_r2_log = np.nan
+    mae_hrr = np.nan
+    weighted_mae_hrr = np.nan
+    if len(fit_df) >= 2:
+        x = np.log(fit_df["durationHours"].to_numpy(dtype=float))
+        y = np.log(fit_df["targetHrr"].to_numpy(dtype=float))
+        weights = fit_df["fitWeight"].to_numpy(dtype=float)
+        weights = np.where(np.isfinite(weights) & (weights > 0.0), weights, 1.0)
+        exponent, log_coefficient = np.polyfit(x, y, deg=1, w=np.sqrt(weights))
+        exponent = min(0.0, float(exponent))
+        coefficient = float(math.exp(log_coefficient))
+        fitted = coefficient * np.power(fit_df["durationHours"].to_numpy(dtype=float), exponent)
+        fitted = np.clip(fitted, float(hrr_min), float(hrr_max))
+        residual = fit_df["targetHrr"].to_numpy(dtype=float) - fitted
+        mae_hrr = float(np.mean(np.abs(residual)))
+        weighted_mae_hrr = float(np.average(np.abs(residual), weights=weights))
+        total = float(np.sum((y - y.mean()) ** 2))
+        predicted_y = np.log(np.clip(fitted, 1e-9, None))
+        r2_log = float(1.0 - np.sum((y - predicted_y) ** 2) / total) if total > 0 else np.nan
+        weighted_mean = float(np.average(y, weights=weights))
+        weighted_total = float(np.sum(weights * (y - weighted_mean) ** 2))
+        weighted_residual = float(np.sum(weights * (y - predicted_y) ** 2))
+        weighted_r2_log = (
+            float(1.0 - weighted_residual / weighted_total) if weighted_total > 0 else np.nan
+        )
+
+    if math.isfinite(coefficient) and math.isfinite(exponent):
+        duration_hours = windows_df["durationHours"].to_numpy(dtype=float)
+        fitted_all = coefficient * np.power(duration_hours, exponent)
+        windows_df["fittedHrr"] = np.clip(fitted_all, float(hrr_min), float(hrr_max))
+        windows_df["residualHrr"] = windows_df["targetHrr"] - windows_df["fittedHrr"]
+    else:
+        windows_df["fittedHrr"] = np.nan
+        windows_df["residualHrr"] = np.nan
+    windows_df["usedForFit"] = fit_mask
+    observed_max = float(working["_duration"].max())
+    windows_df["isExtrapolated"] = windows_df["durationMin"].mul(60.0).gt(observed_max)
+
+    params = dict(base_params)
+    params.update(
+        {
+            "coefficient": coefficient,
+            "exponent": exponent,
+            "r2Log": r2_log,
+            "weightedR2Log": weighted_r2_log,
+            "maeHrr": mae_hrr,
+            "weightedMaeHrr": weighted_mae_hrr,
+            "fitWindowCount": int(fit_mask.sum()),
+            "observedMinDurationSec": float(working["_duration"].min()),
+            "observedMaxDurationSec": observed_max,
+        }
+    )
+    return params, windows_df.reindex(columns=columns)
+
+
+def hrr_for_duration_power_law(duration_sec: float, params: Mapping[str, object]) -> float:
+    """Evaluate fitted sustainable HRR for ``duration_sec``."""
+    coefficient = _to_float(params.get("coefficient"), np.nan)
+    exponent = _to_float(params.get("exponent"), np.nan)
+    if not math.isfinite(coefficient) or not math.isfinite(exponent):
+        return np.nan
+    duration_hours = max(_to_float(duration_sec, np.nan) / 3600.0, 1e-9)
+    hrr = coefficient * duration_hours**exponent
+    hrr_min = _to_float(params.get("hrrMin"), 0.0)
+    hrr_max = _to_float(params.get("hrrMax"), 1.2)
+    return float(np.clip(hrr, hrr_min, hrr_max))
+
+
+def max_duration_for_hrr_power_law(
+    hrr: float,
+    params: Mapping[str, object],
+    clip_to_window: bool = True,
+) -> float:
+    """Invert a fitted HRR-duration power law into max sustainable duration."""
+    coefficient = _to_float(params.get("coefficient"), np.nan)
+    exponent = _to_float(params.get("exponent"), np.nan)
+    reserve = _to_float(hrr, np.nan)
+    if not all(math.isfinite(value) for value in (coefficient, exponent, reserve)):
+        return np.nan
+    min_window = _to_float(params.get("minWindowSec"), np.nan)
+    max_window = _to_float(params.get("maxWindowSec"), np.nan)
+    if abs(exponent) < 1e-12:
+        duration_sec = max_window if reserve <= coefficient and math.isfinite(max_window) else min_window
+    else:
+        duration_hours = (max(reserve, 1e-9) / coefficient) ** (1.0 / exponent)
+        duration_sec = float(duration_hours * 3600.0)
+    if clip_to_window:
+        if math.isfinite(min_window):
+            duration_sec = max(duration_sec, min_window)
+        if math.isfinite(max_window):
+            duration_sec = min(duration_sec, max_window)
+    return float(duration_sec)
+
+
+def compute_redi_load_features(
+    daily_df: pd.DataFrame,
+    load_col: str = "trimp",
+    slow_lam: float = 0.03,
+    fast_lam: float = 0.14,
+    prefix: str = "trimp",
+) -> pd.DataFrame:
+    """Compute slow/fast REDI readiness features from daily workload."""
+    if daily_df.empty:
+        return pd.DataFrame(columns=["date", f"{prefix}RediSlow", f"{prefix}RediFast"])
+    working = daily_df.copy()
+    working["date"] = pd.to_datetime(working["date"], errors="coerce")
+    working = working.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+    values = pd.to_numeric(working.get(load_col), errors="coerce").fillna(0.0).to_numpy()
+    slow_col = f"{prefix}RediSlow"
+    fast_col = f"{prefix}RediFast"
+    working[slow_col] = compute_redi(values, slow_lam)
+    working[fast_col] = compute_redi(values, fast_lam)
+    working[f"{prefix}RediBalance"] = working[slow_col] - working[fast_col]
+    return working[["date", slow_col, fast_col, f"{prefix}RediBalance"]]
+
+
+def attach_previous_daily_features(
+    activity_df: pd.DataFrame,
+    daily_features_df: pd.DataFrame,
+    activity_date_col: str = "startDate",
+    feature_cols: Optional[Sequence[str]] = None,
+) -> pd.DataFrame:
+    """Attach latest strictly previous daily features to each activity."""
+    result = activity_df.copy()
+    if result.empty or daily_features_df.empty:
+        return result
+
+    daily = daily_features_df.copy()
+    daily["date"] = pd.to_datetime(daily["date"], errors="coerce")
+    daily = daily.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+    if feature_cols is None:
+        feature_cols = [col for col in daily.columns if col != "date"]
+    date_key = daily["date"].dt.date
+
+    feature_rows: list[dict[str, object]] = []
+    for _, row in result.iterrows():
+        activity_date = pd.to_datetime(row.get(activity_date_col), errors="coerce")
+        payload: dict[str, object] = {"activityId": str(row.get("activityId", ""))}
+        if pd.isna(activity_date):
+            for col in feature_cols:
+                payload[col] = np.nan
+            feature_rows.append(payload)
+            continue
+        previous = daily[date_key < activity_date.date()]
+        if previous.empty:
+            for col in feature_cols:
+                payload[col] = np.nan
+        else:
+            payload.update(previous.iloc[-1][list(feature_cols)].to_dict())
+        feature_rows.append(payload)
+
+    features = pd.DataFrame(feature_rows)
+    return result.merge(features, on="activityId", how="left", suffixes=("", "_daily"))
+
+
+def add_in_activity_trimp_features(
+    segments_df: pd.DataFrame,
+    decay_lambda: float = 0.30,
+    activity_col: str = "activityId",
+) -> pd.DataFrame:
+    """Add segment TRIMP and leakage-free cumulative in-activity TRIMP features."""
+    if segments_df.empty:
+        return segments_df.copy()
+    result = segments_df.copy()
+    duration_hours = pd.to_numeric(result["actualTimeSec"], errors="coerce").fillna(0.0) / 3_600.0
+    hrr = pd.to_numeric(result.get("meanHrReserve"), errors="coerce").fillna(0.0).clip(0.0, 1.2)
+    result["segmentTrimp"] = duration_hours * hrr * 0.64 * np.exp(1.92 * hrr)
+    result["cumTrimpBefore"] = 0.0
+    result["cumTrimp"] = 0.0
+    result["decayedTrimpBefore"] = 0.0
+    result["decayedTrimp"] = 0.0
+
+    sort_cols = [activity_col]
+    if "segmentIndex" in result.columns:
+        sort_cols.append("segmentIndex")
+    elif "startKm" in result.columns:
+        sort_cols.append("startKm")
+    result = result.sort_values(sort_cols).copy()
+    decay = float(math.exp(-max(0.0, decay_lambda)))
+
+    for _, group in result.groupby(activity_col, sort=False):
+        cumulative = 0.0
+        decayed = 0.0
+        for idx in group.index:
+            trimp = _to_float(result.at[idx, "segmentTrimp"], 0.0)
+            result.at[idx, "cumTrimpBefore"] = cumulative
+            result.at[idx, "decayedTrimpBefore"] = decayed
+            cumulative += trimp
+            decayed = trimp + decay * decayed
+            result.at[idx, "cumTrimp"] = cumulative
+            result.at[idx, "decayedTrimp"] = decayed
+    return result
+
+
+def terrain_family(grade: float) -> str:
+    """Coarse grade family for model diagnostics."""
+    g = _to_float(grade, 0.0)
+    if g >= 0.15:
+        return "steep_climb"
+    if g >= 0.04:
+        return "climb"
+    if g <= -0.15:
+        return "steep_descent"
+    if g <= -0.04:
+        return "descent"
+    return "flat"
+
+
+def _hrr_effort_values(
+    segments_df: pd.DataFrame,
+    hrr_reference: float,
+    min_factor: float,
+    max_factor: float,
+    hrr_col: str,
+) -> np.ndarray:
+    reference = max(float(hrr_reference), 1e-6)
+    hrr = pd.to_numeric(
+        segments_df.get(hrr_col, pd.Series(reference, index=segments_df.index)),
+        errors="coerce",
+    ).fillna(reference)
+    return np.clip(hrr.to_numpy(dtype=float) / reference, float(min_factor), float(max_factor))
+
+
+def _trimp_fatigue_values(
+    segments_df: pd.DataFrame,
+    fatigue_coef: float,
+    fatigue_model: str,
+    trimp_scale: float,
+    min_factor: float,
+    acute_trimp_col: str,
+    secondary_fatigue_coef: float = 0.0,
+    secondary_acute_trimp_col: Optional[str] = None,
+    secondary_fatigue_model: Optional[str] = None,
+) -> np.ndarray:
+    _ = trimp_scale  # Deprecated compatibility argument; fatigue now uses raw load.
+    acute = pd.to_numeric(
+        segments_df.get(acute_trimp_col, pd.Series(0.0, index=segments_df.index)),
+        errors="coerce",
+    ).fillna(0.0)
+    load = acute.to_numpy(dtype=float)
+    primary = _trimp_fatigue_from_load(
+        load,
+        fatigue_coef=fatigue_coef,
+        fatigue_model=fatigue_model,
+        min_factor=min_factor,
+    )
+    if not secondary_acute_trimp_col:
+        return primary
+    secondary = pd.to_numeric(
+        segments_df.get(secondary_acute_trimp_col, pd.Series(0.0, index=segments_df.index)),
+        errors="coerce",
+    ).fillna(0.0)
+    secondary_load = secondary.to_numpy(dtype=float)
+    secondary_fatigue = _trimp_fatigue_from_load(
+        secondary_load,
+        fatigue_coef=secondary_fatigue_coef,
+        fatigue_model=secondary_fatigue_model or fatigue_model,
+        min_factor=min_factor,
+    )
+    return np.clip(primary * secondary_fatigue, float(min_factor), 1.0)
+
+
+def _trimp_fatigue_from_load(
+    load: np.ndarray,
+    fatigue_coef: float,
+    fatigue_model: str,
+    min_factor: float,
+) -> np.ndarray:
+    normalized_load = np.clip(np.asarray(load, dtype=float), 0.0, None)
+    if fatigue_model == "exponential":
+        fatigue = np.exp(-float(fatigue_coef) * normalized_load)
+    else:
+        fatigue = 1.0 - float(fatigue_coef) * normalized_load
+    return np.clip(fatigue, float(min_factor), 1.0)
+
+
+def predict_hrr_trimp_segment_times(
+    segments_df: pd.DataFrame,
+    v_anchor_kmh: float,
+    alpha: float,
+    fatigue_coef: float = 0.0,
+    fatigue_model: str = "linear",
+    hrr_reference: float = 0.70,
+    hrr_min_factor: float = 0.55,
+    hrr_max_factor: float = 1.30,
+    trimp_scale: float = 10.0,
+    min_fatigue_factor: float = 0.50,
+    hrr_col: str = "meanHrReserve",
+    acute_trimp_col: str = "decayedTrimpBefore",
+    secondary_fatigue_coef: float = 0.0,
+    secondary_acute_trimp_col: Optional[str] = None,
+    secondary_fatigue_model: Optional[str] = None,
+    load_factor_col: Optional[str] = None,
+    use_hrr_effort: bool = True,
+    gap_steep_threshold: float = DEFAULT_GAP_STEEP_THRESHOLD,
+    gap_soft_start: float = DEFAULT_GAP_SOFT_START,
+    gap_climb_scale: float = DEFAULT_GAP_CLIMB_SCALE,
+    gap_descent_scale: float = DEFAULT_GAP_DESCENT_SCALE,
+) -> pd.Series:
+    """Predict segment times with a constrained HRR and acute-load speed equation.
+
+    HRR is a fixed linear effort multiplier, while the configured fatigue column is used
+    directly as the acute load. Typical fatigue columns are decayed in-activity TRIMP,
+    cumulative in-activity TRIMP, or normalized route progress. A secondary fatigue
+    column can be multiplied in with its own coefficient for short-term plus muscular
+    fatigue variants. ``trimp_scale`` is kept only for compatibility with older scripts
+    and is ignored.
+
+    ``gap_climb_scale`` / ``gap_descent_scale`` apply an asymmetric trail correction on
+    Minetti GAP for steep grades (``|avgGrade| >= gap_steep_threshold``).
+    """
+    if segments_df.empty:
+        return pd.Series(dtype=float)
+
+    distance = pd.to_numeric(segments_df["distanceKm"], errors="coerce").fillna(0.0)
+    altitude = pd.to_numeric(
+        segments_df.get("meanAltitudeM", pd.Series(0.0, index=segments_df.index)),
+        errors="coerce",
+    ).fillna(0.0)
+    gap = _gap_factors_for_segments(
+        segments_df,
+        steep_threshold=gap_steep_threshold,
+        soft_start=gap_soft_start,
+        climb_scale=gap_climb_scale,
+        descent_scale=gap_descent_scale,
+    ).to_numpy(dtype=float)
+    altitude_values = altitude.map(altitude_factor).to_numpy(dtype=float)
+    if use_hrr_effort:
+        hrr_effort = _hrr_effort_values(
+            segments_df,
+            hrr_reference=hrr_reference,
+            min_factor=hrr_min_factor,
+            max_factor=hrr_max_factor,
+            hrr_col=hrr_col,
+        )
+    else:
+        hrr_effort = np.ones(len(segments_df), dtype=float)
+    fatigue = _trimp_fatigue_values(
+        segments_df,
+        fatigue_coef=fatigue_coef,
+        fatigue_model=fatigue_model,
+        trimp_scale=trimp_scale,
+        min_factor=min_fatigue_factor,
+        acute_trimp_col=acute_trimp_col,
+        secondary_fatigue_coef=secondary_fatigue_coef,
+        secondary_acute_trimp_col=secondary_acute_trimp_col,
+        secondary_fatigue_model=secondary_fatigue_model,
+    )
+    if load_factor_col:
+        load_factor = pd.to_numeric(
+            segments_df.get(load_factor_col, pd.Series(1.0, index=segments_df.index)),
+            errors="coerce",
+        ).fillna(1.0)
+        load_values = np.clip(load_factor.to_numpy(dtype=float), 0.1, 10.0)
+    else:
+        load_values = np.ones(len(segments_df), dtype=float)
+
+    speed = (
+        max(float(v_anchor_kmh) * float(alpha), 1e-9)
+        * altitude_values
+        * load_values
+        * hrr_effort
+        * fatigue
+        / np.clip(gap, 1e-9, None)
+    )
+    speed = np.clip(speed, 0.1, None)
+    predicted = distance.to_numpy(dtype=float) / speed * 3600.0
+    return pd.Series(predicted, index=segments_df.index)
+
+
+def speed_vs_hrr_curve(
+    *,
+    hrr_values: Iterable[float],
+    v_anchor_kmh: float,
+    alpha: float,
+    distance_km: float = 1.0,
+    avg_grade: float = 0.0,
+    mean_altitude_m: float = 0.0,
+    fatigue_coef: float = 0.0,
+    fatigue_model: str = "exponential",
+    cum_trimp_before: float = 0.0,
+    hrr_reference: float = 0.88,
+    hrr_min_factor: float = 0.30,
+    hrr_max_factor: float = 1.0,
+    min_fatigue_factor: float = 0.60,
+    gap_steep_threshold: float = DEFAULT_GAP_STEEP_THRESHOLD,
+    gap_soft_start: float = DEFAULT_GAP_SOFT_START,
+    gap_climb_scale: float = DEFAULT_GAP_CLIMB_SCALE,
+    gap_descent_scale: float = DEFAULT_GAP_DESCENT_SCALE,
+) -> pd.DataFrame:
+    """Predicted equivalent/ground speed vs HRR on a single synthetic segment.
+
+    Fresh-segment default uses ``cum_trimp_before=0``. The returned speed is the
+    model ground speed on the given grade (km/h), not grade-adjusted pace.
+    """
+    rows: list[dict[str, float]] = []
+    base_gap = float(gap_factor(float(avg_grade)))
+    for hrr in hrr_values:
+        segment = pd.DataFrame(
+            [
+                {
+                    "distanceKm": float(distance_km),
+                    "avgGrade": float(avg_grade),
+                    "meanAltitudeM": float(mean_altitude_m),
+                    "gapFactorIntegrated": base_gap,
+                    "meanHrReserve": float(hrr),
+                    "cumTrimpBefore": float(cum_trimp_before),
+                    "decayedTrimpBefore": float(cum_trimp_before),
+                    "rediReadinessFactor": 1.0,
+                }
+            ]
+        )
+        predicted_time = float(
+            predict_hrr_trimp_segment_times(
+                segment,
+                v_anchor_kmh=v_anchor_kmh,
+                alpha=alpha,
+                fatigue_coef=fatigue_coef,
+                fatigue_model=fatigue_model,
+                hrr_reference=hrr_reference,
+                hrr_min_factor=hrr_min_factor,
+                hrr_max_factor=hrr_max_factor,
+                min_fatigue_factor=min_fatigue_factor,
+                hrr_col="meanHrReserve",
+                acute_trimp_col="cumTrimpBefore",
+                load_factor_col="rediReadinessFactor",
+                use_hrr_effort=True,
+                gap_steep_threshold=gap_steep_threshold,
+                gap_soft_start=gap_soft_start,
+                gap_climb_scale=gap_climb_scale,
+                gap_descent_scale=gap_descent_scale,
+            ).iloc[0]
+        )
+        speed_kmh = float(distance_km) / max(predicted_time, 1e-9) * 3600.0
+        rows.append(
+            {
+                "hrr": float(hrr),
+                "distanceKm": float(distance_km),
+                "avgGrade": float(avg_grade),
+                "meanAltitudeM": float(mean_altitude_m),
+                "cumTrimpBefore": float(cum_trimp_before),
+                "predictedTimeSec": predicted_time,
+                "speedKmh": speed_kmh,
+                "paceMinPerKm": (predicted_time / 60.0) / max(float(distance_km), 1e-9),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _segment_trimp_from_prediction(time_sec: float, hrr: float) -> float:
+    duration_hours = max(0.0, _to_float(time_sec, 0.0)) / 3600.0
+    reserve = max(0.0, min(1.2, _to_float(hrr, 0.0)))
+    return float(duration_hours * reserve * 0.64 * math.exp(1.92 * reserve))
+
+
+def _cumulative_trimp_fatigue_state(
+    cumulative_trimp: float,
+    fatigue_coef: float,
+    fatigue_model: str,
+    trimp_scale: float,
+    min_factor: float,
+) -> float:
+    _ = trimp_scale  # Deprecated compatibility argument; fatigue now uses raw load.
+    load = np.array([max(0.0, _to_float(cumulative_trimp, 0.0))])
+    return float(
+        _trimp_fatigue_from_load(
+            load,
+            fatigue_coef=fatigue_coef,
+            fatigue_model=fatigue_model,
+            min_factor=min_factor,
+        )[0]
+    )
+
+
+def simulate_constant_hrr_route(
+    segments_df: pd.DataFrame,
+    hrr: float,
+    v_anchor_kmh: float,
+    alpha: float,
+    fatigue_coef: float = 0.0,
+    fatigue_model: str = "linear",
+    hrr_reference: float = 0.70,
+    hrr_min_factor: float = 0.55,
+    hrr_max_factor: float = 1.30,
+    trimp_scale: float = 10.0,
+    decay_lambda: float = 0.30,
+    min_fatigue_factor: float = 0.50,
+    load_factor: float = 1.0,
+    use_hrr_effort: bool = True,
+    fatigue_input_col: str = "cumTrimpBefore",
+    gap_steep_threshold: float = DEFAULT_GAP_STEEP_THRESHOLD,
+    gap_soft_start: float = DEFAULT_GAP_SOFT_START,
+    gap_climb_scale: float = DEFAULT_GAP_CLIMB_SCALE,
+    gap_descent_scale: float = DEFAULT_GAP_DESCENT_SCALE,
+) -> pd.DataFrame:
+    """Predict a planned route at constant HRR with sequential predicted TRIMP fatigue.
+
+    By default, the speed penalty uses cumulative predicted TRIMP before each segment.
+    That makes fixed-HRR performance decline monotonically as acute work is consumed.
+    Pass ``fatigue_input_col="decayedTrimpBefore"`` to reproduce the recent-load state.
+    """
+    if segments_df.empty:
+        return segments_df.copy()
+
+    route = segments_df.sort_values(["segmentIndex", "startKm"], na_position="last").copy()
+    predicted_rows: list[pd.Series] = []
+    cumulative_trimp = 0.0
+    decayed_trimp = 0.0
+    decay = math.exp(-max(0.0, float(decay_lambda)))
+
+    for _, segment in route.iterrows():
+        one_segment = pd.DataFrame([segment]).copy()
+        one_segment["meanHrReserve"] = float(hrr)
+        one_segment["cumTrimpBefore"] = cumulative_trimp
+        one_segment["decayedTrimpBefore"] = decayed_trimp
+        one_segment["_preRaceLoadFactor"] = float(load_factor)
+        fatigue_state_before = _cumulative_trimp_fatigue_state(
+            cumulative_trimp,
+            fatigue_coef=fatigue_coef,
+            fatigue_model=fatigue_model,
+            trimp_scale=trimp_scale,
+            min_factor=min_fatigue_factor,
+        )
+        predicted_time = float(
+            predict_hrr_trimp_segment_times(
+                one_segment,
+                v_anchor_kmh=v_anchor_kmh,
+                alpha=alpha,
+                fatigue_coef=fatigue_coef,
+                fatigue_model=fatigue_model,
+                hrr_reference=hrr_reference,
+                hrr_min_factor=hrr_min_factor,
+                hrr_max_factor=hrr_max_factor,
+                trimp_scale=trimp_scale,
+                min_fatigue_factor=min_fatigue_factor,
+                hrr_col="meanHrReserve",
+                acute_trimp_col=fatigue_input_col,
+                load_factor_col="_preRaceLoadFactor",
+                use_hrr_effort=use_hrr_effort,
+                gap_steep_threshold=gap_steep_threshold,
+                gap_soft_start=gap_soft_start,
+                gap_climb_scale=gap_climb_scale,
+                gap_descent_scale=gap_descent_scale,
+            ).iloc[0]
+        )
+        segment_trimp = _segment_trimp_from_prediction(predicted_time, float(hrr))
+        output = one_segment.iloc[0].copy()
+        output["predictedTimeSec"] = predicted_time
+        output["predictedPaceMinKm"] = (
+            predicted_time / 60.0 / max(_to_float(output.get("distanceKm"), 0.0), 1e-9)
+        )
+        output["segmentTrimp"] = segment_trimp
+        output["cumTrimp"] = cumulative_trimp + segment_trimp
+        output["decayedTrimp"] = segment_trimp + decay * decayed_trimp
+        output["predictedFatigueStateBefore"] = fatigue_state_before
+        output["predictedFatigueState"] = _cumulative_trimp_fatigue_state(
+            cumulative_trimp + segment_trimp,
+            fatigue_coef=fatigue_coef,
+            fatigue_model=fatigue_model,
+            trimp_scale=trimp_scale,
+            min_factor=min_fatigue_factor,
+        )
+        predicted_rows.append(output)
+        cumulative_trimp += segment_trimp
+        decayed_trimp = segment_trimp + decay * decayed_trimp
+
+    return pd.DataFrame(predicted_rows).reset_index(drop=True)
+
+
+def sweep_constant_hrr_route(
+    segments_df: pd.DataFrame,
+    hrr_values: Iterable[float],
+    v_anchor_kmh: float,
+    alpha: float,
+    fatigue_coef: float = 0.0,
+    fatigue_model: str = "linear",
+    hrr_reference: float = 0.70,
+    hrr_min_factor: float = 0.55,
+    hrr_max_factor: float = 1.30,
+    trimp_scale: float = 10.0,
+    decay_lambda: float = 0.30,
+    min_fatigue_factor: float = 0.50,
+    load_factor: float = 1.0,
+    envelope_df: Optional[pd.DataFrame] = None,
+    hr_rest: Optional[float] = None,
+    hr_max: Optional[float] = None,
+    fatigue_input_col: str = "cumTrimpBefore",
+    use_hrr_effort: bool = True,
+    gap_steep_threshold: float = DEFAULT_GAP_STEEP_THRESHOLD,
+    gap_soft_start: float = DEFAULT_GAP_SOFT_START,
+    gap_climb_scale: float = DEFAULT_GAP_CLIMB_SCALE,
+    gap_descent_scale: float = DEFAULT_GAP_DESCENT_SCALE,
+) -> pd.DataFrame:
+    """Sweep constant-HRR race estimates and mark historically feasible choices."""
+    route_distance = float(
+        pd.to_numeric(
+            segments_df.get("distanceKm", pd.Series(dtype=float)),
+            errors="coerce",
+        ).sum()
+    )
+    has_envelope = envelope_df is not None and not envelope_df.empty
+    rows: list[dict[str, object]] = []
+    for hrr in sorted({float(value) for value in hrr_values}):
+        prediction = simulate_constant_hrr_route(
+            segments_df,
+            hrr=hrr,
+            v_anchor_kmh=v_anchor_kmh,
+            alpha=alpha,
+            fatigue_coef=fatigue_coef,
+            fatigue_model=fatigue_model,
+            hrr_reference=hrr_reference,
+            hrr_min_factor=hrr_min_factor,
+            hrr_max_factor=hrr_max_factor,
+            trimp_scale=trimp_scale,
+            decay_lambda=decay_lambda,
+            min_fatigue_factor=min_fatigue_factor,
+            load_factor=load_factor,
+            fatigue_input_col=fatigue_input_col,
+            use_hrr_effort=use_hrr_effort,
+            gap_steep_threshold=gap_steep_threshold,
+            gap_soft_start=gap_soft_start,
+            gap_climb_scale=gap_climb_scale,
+            gap_descent_scale=gap_descent_scale,
+        )
+        total_time = float(pd.to_numeric(prediction.get("predictedTimeSec"), errors="coerce").sum())
+        max_duration = max_duration_for_hrr(hrr, envelope_df) if has_envelope else np.nan
+        has_limit = math.isfinite(max_duration)
+        feasible = bool(total_time <= max_duration) if has_envelope and has_limit else not has_envelope
+        heart_rate_bpm = (
+            float(hr_rest) + hrr * (float(hr_max) - float(hr_rest))
+            if hr_rest is not None and hr_max is not None and hr_max > hr_rest
+            else np.nan
+        )
+        rows.append(
+            {
+                "hrr": hrr,
+                "heartRateBpm": heart_rate_bpm,
+                "predictedTimeSec": total_time,
+                "predictedTimeMin": total_time / 60.0,
+                "predictedTimeHours": total_time / 3600.0,
+                "distanceKm": route_distance,
+                "avgSpeedKmh": route_distance / (total_time / 3600.0)
+                if total_time > 0 and route_distance > 0
+                else np.nan,
+                "paceMinPerKm": (total_time / 60.0) / route_distance
+                if route_distance > 0
+                else np.nan,
+                "maxSustainableSec": max_duration,
+                "maxSustainableHours": max_duration / 3600.0 if has_limit else np.nan,
+                "sustainabilityMarginMin": (max_duration - total_time) / 60.0
+                if has_limit
+                else np.nan,
+                "feasible": feasible,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def select_best_constant_hrr(sweep_df: pd.DataFrame) -> pd.Series:
+    """Select the fastest feasible HRR row, or least-infeasible row if none is feasible."""
+    if sweep_df.empty:
+        return pd.Series(dtype=object)
+    working = sweep_df.copy()
+    feasible_col = working.get("feasible", pd.Series(False, index=working.index))
+    feasible = working[feasible_col.astype(bool)]
+    if not feasible.empty:
+        return feasible.sort_values(["predictedTimeSec", "hrr"], ascending=[True, True]).iloc[0]
+    if "sustainabilityMarginMin" in working.columns:
+        return working.sort_values(["sustainabilityMarginMin", "predictedTimeSec"], ascending=[False, True]).iloc[0]
+    return working.sort_values("predictedTimeSec").iloc[0]

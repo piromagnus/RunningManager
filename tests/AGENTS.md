@@ -12,6 +12,7 @@ Pytest test suite with fixtures and fakes.
 | `test_metrics_service.py` | Metrics pipeline tests |
 | `test_metrics_sport_type.py` | Sport type categorization tests |
 | `test_analytics_service.py` | Analytics service tests |
+| `test_performance_analytics.py` | Reusable performance analytics helpers tests |
 | `test_csv_storage.py` | CsvStorage tests |
 | `test_repositories.py` | Repository CRUD tests |
 | `test_interval_utils.py` | Interval normalization tests |
