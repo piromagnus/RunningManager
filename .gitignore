@@ -13,6 +13,7 @@ data/metrics_ts
 data/timeseries
 data/laps
 data/hr_zones
+data/exp_perf_predictions/
 
 .python-version
 .venv/

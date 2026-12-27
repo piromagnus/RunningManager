@@ -93,17 +93,25 @@ class CsvStorage:
             # Update first match
             idx = df.index[mask][0]
             for k, v in row.items():
-                if k in df.columns:
-                    df.at[idx, k] = v
-                else:
-                    df[k] = None
-                    df.at[idx, k] = v
+                if k not in df.columns:
+                    df[k] = pd.Series([None] * len(df), index=df.index, dtype="object")
+                elif isinstance(v, str) and not (
+                    pd.api.types.is_object_dtype(df[k].dtype)
+                    or pd.api.types.is_string_dtype(df[k].dtype)
+                ):
+                    df[k] = df[k].astype("object")
+                df.at[idx, k] = v
             self.write_csv(relative, df)
         else:
             # Append new row with all columns present
             # Ensure all columns in union
-            for k in row.keys():
+            for k, v in row.items():
                 if k not in df.columns:
-                    df[k] = None
+                    df[k] = pd.Series([None] * len(df), index=df.index, dtype="object")
+                elif isinstance(v, str) and not (
+                    pd.api.types.is_object_dtype(df[k].dtype)
+                    or pd.api.types.is_string_dtype(df[k].dtype)
+                ):
+                    df[k] = df[k].astype("object")
             df.loc[len(df)] = row
             self.write_csv(relative, df)
