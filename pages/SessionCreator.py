@@ -29,7 +29,6 @@ from widgets.session_importer import render_session_importer
 from widgets.template_actions import render_template_actions
 from widgets.template_selector import render_template_selector
 
-st.set_page_config(page_title="Running Manager - Session Creator", layout="wide")
 apply_theme()
 st.title("Session Template Creator")
 

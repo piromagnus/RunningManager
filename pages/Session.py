@@ -18,7 +18,6 @@ from services.planner_service import PlannerService
 from services.interval_utils import describe_action, normalize_steps
 
 
-st.set_page_config(page_title="Running Manager - Session")
 apply_theme()
 st.title("Session details")
 

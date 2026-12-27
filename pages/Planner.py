@@ -27,7 +27,6 @@ from utils.time import iso_week_end, iso_week_start, to_date
 from utils.ui_helpers import get_dialog_factory
 from widgets.week_view import render_week_view
 
-st.set_page_config(page_title="Running Manager - Planner", layout="wide")
 apply_theme()
 st.title("Planner")
 
