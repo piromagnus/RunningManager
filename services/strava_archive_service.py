@@ -18,6 +18,7 @@ from typing import Any, BinaryIO, Callable, Dict, List, Optional, Union
 
 import pandas as pd
 
+from core.ingestion.dedup import ActivityMatchIndex
 from persistence.csv_storage import CsvStorage
 from services.strava_service import StravaService
 from utils.config import Config
@@ -58,6 +59,7 @@ class StravaArchiveService:
             "imported": 0,
             "merged": 0,
             "already_complete": 0,
+            "duplicates_skipped": 0,
             "missing_file": 0,
             "parse_failed": 0,
             "touched_ids": [],
@@ -65,6 +67,8 @@ class StravaArchiveService:
         touched: List[str] = []
         touched_with_ts: set[str] = set()
         start_dates: list[dt.date] = []
+        assert self.strava is not None
+        match_index = ActivityMatchIndex(self.strava.activities.list(athleteId=athlete_id))
 
         with self._open_zip(zip_source) as zf:
             activities_csv_name = self._find_activities_csv(zf)
@@ -91,14 +95,18 @@ class StravaArchiveService:
                     zf=zf,
                     athlete_id=athlete_id,
                     meta=row,
+                    match_index=match_index,
                 )
                 status = result["status"]
+                canonical_id = str(result.get("canonical_id") or activity_id)
+                if result.get("cross_provider_duplicate"):
+                    stats["duplicates_skipped"] += 1
                 if status == "imported":
                     stats["imported"] += 1
-                    touched.append(activity_id)
+                    touched.append(canonical_id)
                 elif status == "merged":
                     stats["merged"] += 1
-                    touched.append(activity_id)
+                    touched.append(canonical_id)
                 else:
                     stats["already_complete"] += 1
 
@@ -108,7 +116,7 @@ class StravaArchiveService:
                     stats["parse_failed"] += 1
 
                 if result.get("has_timeseries") and status in {"imported", "merged"}:
-                    touched_with_ts.add(activity_id)
+                    touched_with_ts.add(canonical_id)
                 if result.get("start_date") is not None and status in {"imported", "merged"}:
                     start_dates.append(result["start_date"])
 
@@ -131,17 +139,36 @@ class StravaArchiveService:
         zf: zipfile.ZipFile,
         athlete_id: str,
         meta: Dict[str, Any],
+        match_index: ActivityMatchIndex,
     ) -> Dict[str, Any]:
         assert self.strava is not None
         activity_id = str(meta["activity_id"])
         detail = self._detail_from_csv_row(meta)
         filename = str(meta.get("filename") or "").strip()
 
-        had_ts = self.strava._timeseries_exists(activity_id)  # noqa: SLF001
-
-        merged_detail, raw_path, raw_changed = self.strava.merge_and_save_raw(
-            activity_id, detail
+        candidate_row = self.strava._map_activity_row(  # noqa: SLF001
+            detail=detail,
+            athlete_id=athlete_id,
+            has_timeseries=False,
+            raw_path=self.config.raw_strava_dir / f"{activity_id}.json",
         )
+        dup_id = match_index.find_duplicate(
+            candidate_row,
+            extra_start_times=(detail.get("start_date"), detail.get("start_date_local")),
+        )
+        cross_provider_duplicate = dup_id is not None and dup_id != activity_id
+        target_id = dup_id if cross_provider_duplicate else activity_id
+
+        had_ts = self.strava._timeseries_exists(target_id)  # noqa: SLF001
+
+        raw_changed = False
+        if cross_provider_duplicate:
+            merged_detail = detail
+            raw_path = self.config.raw_strava_dir / f"{activity_id}.json"
+        else:
+            merged_detail, raw_path, raw_changed = self.strava.merge_and_save_raw(
+                activity_id, detail
+            )
 
         wrote_ts = False
         parse_failed = False
@@ -171,7 +198,7 @@ class StravaArchiveService:
                             )
                         else:
                             wrote_ts = self.strava.save_timeseries_dataframe(
-                                activity_id, ts_df
+                                target_id, ts_df
                             )
                     except Exception:
                         parse_failed = True
@@ -181,12 +208,13 @@ class StravaArchiveService:
                             filename,
                         )
 
-        has_timeseries = self.strava._timeseries_exists(activity_id)  # noqa: SLF001
-        _, created, row_merged = self.strava.upsert_activity_row_from_detail(
+        has_timeseries = self.strava._timeseries_exists(target_id)  # noqa: SLF001
+        canonical_id, created, row_merged = self.strava.upsert_activity_row_from_detail(
             athlete_id=athlete_id,
             detail=merged_detail,
             has_timeseries=has_timeseries,
             raw_path=raw_path,
+            match_index=match_index,
         )
 
         changed = created or row_merged or raw_changed or wrote_ts
@@ -199,6 +227,8 @@ class StravaArchiveService:
 
         return {
             "status": status,
+            "canonical_id": canonical_id,
+            "cross_provider_duplicate": cross_provider_duplicate,
             "missing_file": missing_file,
             "parse_failed": parse_failed,
             "has_timeseries": has_timeseries,

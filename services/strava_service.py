@@ -19,6 +19,7 @@ import pandas as pd
 import portalocker
 import requests
 
+from core.ingestion.dedup import ActivityMatchIndex
 from persistence.csv_storage import CsvStorage
 from persistence.repositories import ActivitiesRepo, SettingsRepo, TokensRepo
 from services.hr_zones_service import HrZonesService
@@ -48,6 +49,79 @@ from utils.strava_merge import (
 LOGGER = logging.getLogger(__name__)
 API_BASE = STRAVA_API_BASE
 TOKEN_URL = STRAVA_TOKEN_URL
+
+
+class StravaApiError(RuntimeError):
+    """Structured Strava HTTP/API error with actionable user-facing diagnostics."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        user_message: str,
+        resource: str = "",
+        field: str = "",
+        code: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.user_message = user_message
+        self.resource = resource
+        self.field = field
+        self.code = code
+
+
+def _build_strava_api_error(status_code: int, body_text: str) -> StravaApiError:
+    """Parse Strava error JSON into a structured, actionable StravaApiError."""
+    raw_msg = (
+        "Strava API rate limit exceeded"
+        if status_code == 429
+        else f"Strava API error {status_code}: {body_text}"
+    )
+    resource = field_name = code = ""
+    try:
+        payload = json.loads(body_text or "{}")
+        errors = payload.get("errors")
+        if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+            resource = str(errors[0].get("resource") or "")
+            field_name = str(errors[0].get("field") or "")
+            code = str(errors[0].get("code") or "")
+    except Exception:
+        pass
+
+    if status_code == 403 and resource.lower() == "application" and code.lower() == "inactive":
+        user_msg = (
+            "L'application API Strava est désactivée (« Application Status: Inactive », HTTP 403). "
+            "Réactivez ou vérifiez votre application sur https://www.strava.com/settings/api, "
+            "ou utilisez l'import d'archive GDPR Strava / Garmin Connect en attendant."
+        )
+    elif status_code == 401:
+        user_msg = (
+            "Autorisation Strava expirée ou révoquée (HTTP 401). "
+            "Cliquez sur « Déconnecter » puis reconnectez votre compte Strava."
+        )
+    elif status_code == 403:
+        user_msg = (
+            "Accès refusé par Strava (HTTP 403). Vérifiez les permissions de votre application "
+            "API (scope `activity:read_all`) ou reconnectez votre compte."
+        )
+    elif status_code == 429:
+        user_msg = (
+            "Quota API Strava atteint (HTTP 429). Réessayez dans 15 minutes ou importez "
+            "une archive GDPR ZIP."
+        )
+    else:
+        user_msg = f"Erreur API Strava (HTTP {status_code}). Réessayez plus tard."
+
+    return StravaApiError(
+        raw_msg,
+        status_code=status_code,
+        user_message=user_msg,
+        resource=resource,
+        field=field_name,
+        code=code,
+    )
 
 @dataclass
 class StravaService:
@@ -188,10 +262,12 @@ class StravaService:
 
         existing_ids = self._existing_activity_ids()
         existing_raw_ids = self._existing_raw_ids()
+        match_index = ActivityMatchIndex(self.activities.list(athleteId=athlete_id))
 
         imported_from_api: List[str] = []  # newly downloaded or enriched from API
         created_rows: List[str] = []  # activity rows newly created (from API or cache)
         merged_rows: List[str] = []  # existing rows that received merge fills
+        duplicates_skipped: List[str] = []
         created_rows_with_ts: set[str] = set()
         created_start_dates: list[dt.date] = []
 
@@ -202,9 +278,11 @@ class StravaService:
                 after_ts=after_ts,
                 existing_ids=existing_ids,
                 existing_raw_ids=existing_raw_ids,
+                match_index=match_index,
                 imported_from_api=imported_from_api,
                 created_rows=created_rows,
                 merged_rows=merged_rows,
+                duplicates_skipped=duplicates_skipped,
                 created_rows_with_ts=created_rows_with_ts,
                 created_start_dates=created_start_dates,
             )
@@ -222,13 +300,29 @@ class StravaService:
                 "downloaded_count": len(imported_from_api),
                 "created_rows_count": len(created_rows),
                 "merged_rows_count": len(merged_rows),
+                "duplicates_skipped": len(duplicates_skipped),
                 "created_from_cache_count": len(created_from_cache),
                 "downloaded_ids": list(imported_from_api),
                 "created_from_cache_ids": created_from_cache,
                 "merged_ids": list(merged_rows),
+                "duplicate_ids": list(duplicates_skipped),
             }
 
         return imported_from_api
+
+    def disconnect(self, athlete_id: str) -> bool:
+        """Remove stored Strava OAuth tokens for `athlete_id`."""
+        df = self.tokens.list()
+        if df.empty or "athleteId" not in df.columns or "provider" not in df.columns:
+            return False
+        mask = (df["athleteId"].astype(str) == str(athlete_id)) & (
+            df["provider"].astype(str) == STRAVA_PROVIDER
+        )
+        if not mask.any():
+            return False
+        remaining = df[~mask].reset_index(drop=True)
+        self.tokens.storage.write_csv(self.tokens.file_name, remaining)
+        return True
 
     def _sync_recent_activity_rows(
         self,
@@ -238,9 +332,11 @@ class StravaService:
         after_ts: int,
         existing_ids: set[str],
         existing_raw_ids: set[str],
+        match_index: ActivityMatchIndex,
         imported_from_api: List[str],
         created_rows: List[str],
         merged_rows: List[str],
+        duplicates_skipped: List[str],
         created_rows_with_ts: set[str],
         created_start_dates: list[dt.date],
     ) -> None:
@@ -248,6 +344,40 @@ class StravaService:
             activity_id = str(summary.get("id"))
             if not activity_id:
                 continue
+
+            # Cross-provider duplicate guard (e.g., workout already synced from Garmin)
+            if activity_id not in existing_ids:
+                summary_candidate = self._map_activity_row(
+                    detail=summary,
+                    athlete_id=athlete_id,
+                    has_timeseries=False,
+                    raw_path=self.config.raw_strava_dir / f"{activity_id}.json",
+                )
+                dup_id = match_index.find_duplicate(
+                    summary_candidate,
+                    extra_start_times=(summary.get("start_date"), summary.get("start_date_local")),
+                )
+                if dup_id is not None and dup_id != activity_id:
+                    duplicates_skipped.append(activity_id)
+                    existing_row = self.activities.get(dup_id) or {}
+                    updates = merge_activity_row_updates(existing_row, summary_candidate)
+                    # Preserve canonical provider & rawJsonPath on cross-provider merge
+                    updates.pop("source", None)
+                    updates.pop("rawJsonPath", None)
+                    if not self._timeseries_exists(dup_id):
+                        try:
+                            streams = self._get_streams(access_token, activity_id)
+                            if self._save_timeseries(dup_id, summary, streams):
+                                updates["hasTimeseries"] = True
+                                created_rows_with_ts.add(dup_id)
+                        except Exception:
+                            LOGGER.warning("Could not enrich missing timeseries for duplicate %s", dup_id)
+                    if updates:
+                        self.activities.update(dup_id, updates)
+                        if dup_id not in merged_rows:
+                            merged_rows.append(dup_id)
+                        self._append_start_date(summary, created_start_dates)
+                    continue
 
             has_raw = activity_id in existing_raw_ids
             raw_path = self.config.raw_strava_dir / f"{activity_id}.json"
@@ -315,6 +445,7 @@ class StravaService:
             if not has_row:
                 self.activities.create(mapped)
                 existing_ids.add(activity_id)
+                match_index.add(mapped)
                 created_rows.append(activity_id)
                 if has_timeseries:
                     created_rows_with_ts.add(activity_id)
@@ -391,18 +522,15 @@ class StravaService:
         
         Args:
             athlete_id: The athlete ID to rebuild activities for
-            progress_callback: Optional callback function(current, total, activity_id) called during metrics_ts recomputation
+            progress_callback: Optional callback(current, total, activity_id) for metrics_ts
         """
         raw_dir = self.config.raw_strava_dir
         headers = self.activities.headers
         rows: List[Dict[str, Any]] = []
         activity_ids: List[str] = []
-        
+
         # Load existing activities to preserve those not in cache
         existing_df = self.activities.list()
-        existing_activity_ids = set()
-        if not existing_df.empty and "activityId" in existing_df.columns:
-            existing_activity_ids = set(existing_df["activityId"].astype(str))
         
         # Rebuild from cache
         if raw_dir.exists():
@@ -606,6 +734,13 @@ class StravaService:
         return {path.stem for path in raw_dir.glob("*.json")}
 
     def _timeseries_exists(self, activity_id: str) -> bool:
+        if hasattr(self.storage, "read_activity_dataset"):
+            try:
+                ds = self.storage.read_activity_dataset("timeseries", str(activity_id))
+                if ds is not None and not ds.empty:
+                    return True
+            except Exception:
+                pass
         path = self.config.timeseries_dir / f"{activity_id}.csv"
         if not path.exists() or path.stat().st_size == 0:
             return False
@@ -663,14 +798,17 @@ class StravaService:
             return False
         if df is None or df.empty:
             return False
-        path = self.config.timeseries_dir / f"{activity_id}.csv"
-        path.parent.mkdir(parents=True, exist_ok=True)
         columns = ["timestamp", "hr", "paceKmh", "elevationM", "cadence", "lat", "lon"]
         out = df.copy()
         for col in columns:
             if col not in out.columns:
                 out[col] = None
-        out[columns].to_csv(path, index=False)
+        ordered = out[columns]
+        if hasattr(self.storage, "write_activity_dataset"):
+            self.storage.write_activity_dataset("timeseries", str(activity_id), ordered)
+        path = self.config.timeseries_dir / f"{activity_id}.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ordered.to_csv(path, index=False)
         return True
 
     def upsert_activity_row_from_detail(
@@ -680,10 +818,11 @@ class StravaService:
         detail: Dict[str, Any],
         has_timeseries: bool,
         raw_path: Path,
+        match_index: Optional[ActivityMatchIndex] = None,
     ) -> tuple[str, bool, bool]:
-        """Create or merge-fill an activities.csv row.
+        """Create or merge-fill an activities row (deduplicating across Garmin/Strava).
 
-        Returns ``(activity_id, created, merged)``.
+        Returns ``(canonical_activity_id, created, merged)``.
         """
         activity_id = str(detail.get("id"))
         mapped = self._map_activity_row(
@@ -693,14 +832,33 @@ class StravaService:
             raw_path=raw_path,
         )
         existing = self.activities.get(activity_id)
+        target_id = activity_id
+        cross_provider = False
+        if existing is None:
+            idx = match_index or ActivityMatchIndex(self.activities.list(athleteId=athlete_id))
+            dup_id = idx.find_duplicate(
+                mapped,
+                extra_start_times=(detail.get("start_date"), detail.get("start_date_local")),
+            )
+            if dup_id is not None and dup_id != activity_id:
+                existing = self.activities.get(dup_id)
+                if existing is not None:
+                    target_id = dup_id
+                    cross_provider = True
+
         if existing is None:
             self.activities.create(mapped)
+            if match_index is not None:
+                match_index.add(mapped)
             return activity_id, True, False
         updates = merge_activity_row_updates(existing, mapped)
+        if cross_provider:
+            updates.pop("source", None)
+            updates.pop("rawJsonPath", None)
         if updates:
-            self.activities.update(activity_id, updates)
-            return activity_id, False, True
-        return activity_id, False, False
+            self.activities.update(target_id, updates)
+            return target_id, False, True
+        return target_id, False, False
 
     def _save_timeseries(
         self,
@@ -752,7 +910,10 @@ class StravaService:
         if not records:
             return False
         df = pd.DataFrame(records)
+        if hasattr(self.storage, "write_activity_dataset"):
+            self.storage.write_activity_dataset("timeseries", str(activity_id), df)
         path = self.config.timeseries_dir / f"{activity_id}.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(path, index=False)
         return True
 
@@ -893,8 +1054,8 @@ class StravaService:
                         raise RuntimeError("Strava API returned non-JSON response") from exc
                 return {}
             if response.status_code == 429:
-                raise RuntimeError("Strava API rate limit exceeded")
-            raise RuntimeError(f"Strava API error {response.status_code}: {response.text}")
+                raise _build_strava_api_error(429, response.text)
+            raise _build_strava_api_error(response.status_code, response.text)
         raise RuntimeError("Strava API rate limited; retries exhausted")
 
     def _auth_headers(self, access_token: str) -> Dict[str, str]:
@@ -984,7 +1145,7 @@ class StravaService:
                 if hour == 0:
                     day = (dt_now + dt.timedelta(days=1)).date()
             next_dt = dt.datetime(
-                dt_now.year, dt_now.month, dt_now.day, hour, minutes, 0, tzinfo=dt_now.tzinfo
+                day.year, day.month, day.day, hour, minutes, 0, tzinfo=dt_now.tzinfo
             )
             return max(0, int((next_dt - dt_now).total_seconds()))
 

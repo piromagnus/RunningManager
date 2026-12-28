@@ -19,6 +19,8 @@ from typing import Any, Callable, Protocol
 import pandas as pd
 from garminconnect import Garmin
 
+from core.ingestion.dedup import ActivityMatchIndex
+from core.ingestion.merge import merge_activity_row_updates
 from persistence.csv_storage import CsvStorage
 from persistence.repositories import ActivitiesRepo
 from services.metrics_service import MetricsComputationService
@@ -213,7 +215,10 @@ class GarminImportService:
         client = self._authenticated_client(mfa_code)
         cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
         existing_ids = self._existing_activity_ids()
+        match_index = ActivityMatchIndex(self.activities.list(athleteId=athlete_id))
         imported_ids: list[str] = []
+        merged_ids: list[str] = []
+        duplicate_ids: list[str] = []
         imported_with_timeseries: list[str] = []
         invalid_date_count = 0
         offset = 0
@@ -240,6 +245,39 @@ class GarminImportService:
                 if not activity_id or activity_id in existing_ids:
                     continue
 
+                # Cross-provider duplicate guard (e.g., workout already imported from Strava)
+                summary_norm = self._normalize_activity(summary)
+                summary_row = self._map_activity_row(
+                    summary_norm,
+                    athlete_id,
+                    False,
+                    self.config.data_dir / "raw" / GARMIN_PROVIDER / f"{activity_id}.json",
+                )
+                dup_id = match_index.find_duplicate(
+                    summary_row,
+                    extra_start_times=(summary_norm.get("start_date"), summary_norm.get("start_date_local")),
+                )
+                if dup_id is not None and dup_id != activity_id:
+                    duplicate_ids.append(activity_id)
+                    existing_row = self.activities.get(dup_id) or {}
+                    updates = merge_activity_row_updates(existing_row, summary_row)
+                    updates.pop("source", None)
+                    updates.pop("rawJsonPath", None)
+                    if not self._timeseries_exists(dup_id):
+                        try:
+                            provider_details = client.get_activity_details(activity_id)
+                            if isinstance(provider_details, dict) and self._save_timeseries(
+                                dup_id, provider_details, summary_norm.get("start_date")
+                            ):
+                                updates["hasTimeseries"] = True
+                                imported_with_timeseries.append(dup_id)
+                        except Exception:
+                            LOGGER.warning("Could not enrich missing timeseries for duplicate %s", dup_id)
+                    if updates:
+                        self.activities.update(dup_id, updates)
+                        merged_ids.append(dup_id)
+                    continue
+
                 provider_activity = client.get_activity(activity_id)
                 if not isinstance(provider_activity, dict):
                     raise RuntimeError(f"Garmin returned invalid activity data for {activity_id}")
@@ -255,15 +293,15 @@ class GarminImportService:
                     provider_details,
                     normalized.get("start_date"),
                 )
-                self.activities.create(
-                    self._map_activity_row(
-                        normalized,
-                        athlete_id,
-                        has_timeseries,
-                        raw_path,
-                    )
+                new_row = self._map_activity_row(
+                    normalized,
+                    athlete_id,
+                    has_timeseries,
+                    raw_path,
                 )
+                self.activities.create(new_row)
                 existing_ids.add(activity_id)
+                match_index.add(new_row)
                 imported_ids.append(activity_id)
                 if has_timeseries:
                     imported_with_timeseries.append(activity_id)
@@ -272,15 +310,20 @@ class GarminImportService:
             if len(page) < PAGE_SIZE or reached_cutoff:
                 break
 
-        if imported_ids:
-            MetricsComputationService(self.storage, config=self.config).recompute_for_activities(imported_ids)
+        touched_ids = list(dict.fromkeys([*imported_ids, *merged_ids]))
+        if touched_ids:
+            MetricsComputationService(self.storage, config=self.config).recompute_for_activities(touched_ids)
 
         self.last_sync_stats = {
             "days": days,
             "downloaded_count": len(imported_ids),
+            "merged_count": len(merged_ids),
+            "duplicates_skipped": len(duplicate_ids),
             "timeseries_count": len(imported_with_timeseries),
             "invalid_date_count": invalid_date_count,
             "downloaded_ids": imported_ids,
+            "merged_ids": merged_ids,
+            "duplicate_ids": duplicate_ids,
         }
         return imported_ids
 
@@ -418,6 +461,17 @@ class GarminImportService:
             token_file.chmod(0o600)
         except OSError:
             pass
+
+    def _timeseries_exists(self, activity_id: str) -> bool:
+        if hasattr(self.storage, "read_activity_dataset"):
+            try:
+                ds = self.storage.read_activity_dataset("timeseries", str(activity_id))
+                if ds is not None and not ds.empty:
+                    return True
+            except Exception:
+                pass
+        path = self.config.timeseries_dir / f"{activity_id}.csv"
+        return path.exists() and path.stat().st_size > 0
 
     def _existing_activity_ids(self) -> set[str]:
         activities_df = self.activities.list()

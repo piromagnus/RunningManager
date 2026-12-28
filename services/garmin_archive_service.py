@@ -23,6 +23,7 @@ from typing import Any, BinaryIO, Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from core.ingestion.dedup import ActivityMatchIndex
 from persistence.csv_storage import CsvStorage
 from persistence.repositories import ActivitiesRepo
 from services.garmin_import_api import GARMIN_PROVIDER, GarminImportService
@@ -88,11 +89,13 @@ class GarminArchiveService:
             "imported": 0,
             "merged": 0,
             "already_complete": 0,
+            "duplicates_skipped": 0,
             "missing_file": 0,
             "parse_failed": 0,
             "touched_ids": [],
         }
         touched: List[str] = []
+        match_index = ActivityMatchIndex(self.activities.list(athleteId=athlete_id))
 
         with self._open_zip(zip_source) as zf:
             summaries = self._read_summarized_activities(zf)
@@ -122,14 +125,18 @@ class GarminArchiveService:
                     activity_id=activity_id,
                     summary=summary,
                     track_entry=track_entry,
+                    match_index=match_index,
                 )
                 status = result["status"]
+                canonical_id = str(result.get("canonical_id") or activity_id)
+                if result.get("cross_provider_duplicate"):
+                    stats["duplicates_skipped"] += 1
                 if status == "imported":
                     stats["imported"] += 1
-                    touched.append(activity_id)
+                    touched.append(canonical_id)
                 elif status == "merged":
                     stats["merged"] += 1
-                    touched.append(activity_id)
+                    touched.append(canonical_id)
                 else:
                     stats["already_complete"] += 1
 
@@ -154,9 +161,9 @@ class GarminArchiveService:
         activity_id: str,
         summary: Optional[Dict[str, Any]],
         track_entry: Optional[_TrackEntry],
+        match_index: ActivityMatchIndex,
     ) -> Dict[str, Any]:
-        ts_path = self.config.timeseries_dir / f"{activity_id}.csv"
-        had_ts = ts_path.exists() and ts_path.stat().st_size > 0
+        had_ts = self._timeseries_exists(activity_id)
 
         wrote_ts = False
         parse_failed = False
@@ -183,8 +190,6 @@ class GarminArchiveService:
                             activity_id,
                             track_entry.filename,
                         )
-                    else:
-                        wrote_ts = self._save_timeseries_dataframe(activity_id, parsed_ts)
             except Exception:
                 parse_failed = True
                 LOGGER.exception(
@@ -200,16 +205,42 @@ class GarminArchiveService:
             ts_df=parsed_ts,
             fallback_name=track_entry.basename if track_entry else activity_id,
         )
-        merged_detail, raw_path, raw_changed = self._merge_and_save_raw(
-            activity_id, detail
-        )
 
-        has_timeseries = ts_path.exists() and ts_path.stat().st_size > 0
+        # Check cross-provider duplicate (e.g. same workout already imported from Strava)
+        candidate_row = self._build_activity_row(
+            athlete_id=athlete_id,
+            detail=detail,
+            has_timeseries=False,
+            raw_path=self.config.data_dir / "raw" / GARMIN_PROVIDER / f"{activity_id}.json",
+        )
+        dup_id = match_index.find_duplicate(
+            candidate_row,
+            extra_start_times=(detail.get("start_date"), detail.get("start_date_local")),
+        )
+        cross_provider_duplicate = dup_id is not None and dup_id != activity_id
+        target_id = dup_id if cross_provider_duplicate else activity_id
+
+        if parsed_ts is not None and not parsed_ts.empty and not self._timeseries_exists(target_id):
+            wrote_ts = self._save_timeseries_dataframe(target_id, parsed_ts)
+
+        raw_changed = False
+        if cross_provider_duplicate:
+            raw_path = self.config.data_dir / "raw" / GARMIN_PROVIDER / f"{activity_id}.json"
+            merged_detail = detail
+        else:
+            merged_detail, raw_path, raw_changed = self._merge_and_save_raw(
+                activity_id, detail
+            )
+
+        has_timeseries = self._timeseries_exists(target_id)
         created, row_merged = self._upsert_activity_row(
             athlete_id=athlete_id,
             detail=merged_detail,
             has_timeseries=has_timeseries,
             raw_path=raw_path,
+            target_id=target_id,
+            cross_provider_duplicate=cross_provider_duplicate,
+            match_index=match_index,
         )
 
         changed = created or row_merged or raw_changed or wrote_ts
@@ -222,6 +253,8 @@ class GarminArchiveService:
 
         return {
             "status": status,
+            "canonical_id": target_id,
+            "cross_provider_duplicate": cross_provider_duplicate,
             "missing_file": missing_file,
             "parse_failed": parse_failed,
             "has_timeseries": has_timeseries,
@@ -679,6 +712,17 @@ class GarminArchiveService:
             )
         return merged, path, changed
 
+    def _timeseries_exists(self, activity_id: str) -> bool:
+        if hasattr(self.storage, "read_activity_dataset"):
+            try:
+                ds = self.storage.read_activity_dataset("timeseries", str(activity_id))
+                if ds is not None and not ds.empty:
+                    return True
+            except Exception:
+                pass
+        path = self.config.timeseries_dir / f"{activity_id}.csv"
+        return path.exists() and path.stat().st_size > 0
+
     def _save_timeseries_dataframe(self, activity_id: str, df: pd.DataFrame) -> bool:
         if df.empty:
             return False
@@ -687,22 +731,24 @@ class GarminArchiveService:
             if col not in ordered.columns:
                 ordered[col] = None
         ordered = ordered[TIMESERIES_COLUMNS]
+        if hasattr(self.storage, "write_activity_dataset"):
+            self.storage.write_activity_dataset("timeseries", str(activity_id), ordered)
         path = self.config.timeseries_dir / f"{activity_id}.csv"
         path.parent.mkdir(parents=True, exist_ok=True)
         ordered.to_csv(path, index=False)
         return True
 
-    def _upsert_activity_row(
+    def _build_activity_row(
         self,
         *,
         athlete_id: str,
         detail: Dict[str, Any],
         has_timeseries: bool,
         raw_path: Path,
-    ) -> Tuple[bool, bool]:
+    ) -> Dict[str, Any]:
         activity_id = str(detail["id"])
         distance_m = detail.get("distance")
-        incoming_row: Dict[str, Any] = {
+        return {
             "activityId": activity_id,
             "athleteId": athlete_id,
             "source": GARMIN_PROVIDER,
@@ -720,12 +766,36 @@ class GarminArchiveService:
             "rawJsonPath": self._relative_to_data_dir(raw_path),
         }
 
+    def _upsert_activity_row(
+        self,
+        *,
+        athlete_id: str,
+        detail: Dict[str, Any],
+        has_timeseries: bool,
+        raw_path: Path,
+        target_id: Optional[str] = None,
+        cross_provider_duplicate: bool = False,
+        match_index: Optional[ActivityMatchIndex] = None,
+    ) -> Tuple[bool, bool]:
+        activity_id = str(target_id or detail["id"])
+        incoming_row = self._build_activity_row(
+            athlete_id=athlete_id,
+            detail=detail,
+            has_timeseries=has_timeseries,
+            raw_path=raw_path,
+        )
+
         existing = self.activities.get(activity_id)
         if existing is None:
             self.activities.create(incoming_row)
+            if match_index is not None:
+                match_index.add(incoming_row)
             return True, False
 
         updates = merge_activity_row_updates(existing, incoming_row)
+        if cross_provider_duplicate:
+            updates.pop("source", None)
+            updates.pop("rawJsonPath", None)
         if not updates:
             return False, False
 

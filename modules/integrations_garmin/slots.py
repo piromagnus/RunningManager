@@ -108,6 +108,8 @@ def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
                 try:
                     with st.spinner("Synchronisation Garmin..."):
                         imported = api_svc.sync_last_n_days(athlete_id, int(days))
+                    stats = api_svc.last_sync_stats or {}
+                    dups = int(stats.get("duplicates_skipped", 0))
                     if imported:
                         api.events.publish(
                             ActivitiesImported(
@@ -116,8 +118,11 @@ def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
                                 source="garmin_api",
                             )
                         )
-                        st.success(f"{len(imported)} activité(s) Garmin synchronisée(s).")
+                        extra = f" ({dups} doublon(s) Strava évité(s))" if dups else ""
+                        st.success(f"{len(imported)} activité(s) Garmin synchronisée(s){extra}.")
                         st.cache_data.clear()
+                    elif dups:
+                        st.info(f"Aucune nouvelle activité ({dups} doublon(s) déjà présent(s) via Strava).")
                     else:
                         st.info("Aucune nouvelle activité Garmin.")
                 except Exception as exc:
@@ -152,9 +157,11 @@ def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
                 api.events.publish(
                     ActivitiesImported(athlete_id=athlete_id, activity_ids=tuple(touched), source="garmin_archive")
                 )
+            dups = int(res.get("duplicates_skipped", 0))
+            dup_txt = f", {dups} doublon(s) Strava évité(s)" if dups else ""
             st.success(
                 f"{res.get('imported', 0)} nouvelle(s), {res.get('merged', 0)} fusionnée(s), "
-                f"{res.get('already_complete', 0)} déjà complète(s)."
+                f"{res.get('already_complete', 0)} déjà complète(s){dup_txt}."
             )
             st.cache_data.clear()
         except Exception as exc:

@@ -1,7 +1,7 @@
 """Copyright (C) 2025 Pierre Marrec
 SPDX-License-Identifier: GPL-3.0-or-later
 
-Strava integration slot (GDPR archive import + API sync + cache rebuild).
+Strava integration slot (GDPR archive import + OAuth/API sync + cache rebuild).
 """
 
 from __future__ import annotations
@@ -13,8 +13,24 @@ import streamlit as st
 from core.events import ActivitiesImported
 from persistence.repositories import SettingsRepo, TokensRepo
 from services.strava_archive_service import StravaArchiveService
-from services.strava_service import StravaService
+from services.strava_service import StravaApiError, StravaService
 from utils.coercion import coerce_int
+
+
+def _handle_oauth_callback(strava_svc: StravaService, athlete_id: str) -> None:
+    """Exchange OAuth `?code=...` returned by Strava redirect if present."""
+    code = st.query_params.get("code")
+    if not code:
+        return
+    try:
+        with st.spinner("Finalisation de la connexion Strava..."):
+            strava_svc.exchange_code(athlete_id, str(code))
+        st.query_params.clear()
+        st.success("Compte Strava connecté avec succès.")
+    except StravaApiError as exc:
+        st.error(exc.user_message)
+    except Exception as exc:
+        st.error(f"Connexion OAuth Strava échouée : {exc}")
 
 
 def render_strava_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
@@ -24,6 +40,86 @@ def render_strava_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
         st.warning("Ajoutez un athlète avant d'importer ou synchroniser Strava.")
         return
 
+    st.markdown("#### Synchronisation API Strava")
+    cfg = api.config
+    missing = [
+        k
+        for k, v in (
+            ("STRAVA_CLIENT_ID", cfg.strava_client_id),
+            ("STRAVA_CLIENT_SECRET", cfg.strava_client_secret),
+            ("STRAVA_REDIRECT_URI", cfg.strava_redirect_uri),
+            ("ENCRYPTION_KEY", cfg.encryption_key),
+        )
+        if not v
+    ]
+    if missing:
+        st.info(f"Variables `.env` manquantes pour l'API Strava : {', '.join(missing)}.")
+    else:
+        strava_svc = StravaService(storage=api.store, config=cfg)
+        _handle_oauth_callback(strava_svc, athlete_id)
+
+        tokens = TokensRepo(api.store).list(athleteId=athlete_id)
+        connected = (
+            not tokens.empty and "provider" in tokens.columns and (tokens["provider"] == "strava").any()
+        )
+        if not connected:
+            try:
+                auth_url = strava_svc.authorization_url(state=athlete_id, approval_prompt="auto")
+                st.link_button("Connecter Strava (OAuth)", auth_url, type="primary")
+            except Exception as exc:
+                st.error(f"Configuration OAuth Strava invalide : {exc}")
+        else:
+            settings = SettingsRepo(api.store).get("coach-1") or {}
+            days = coerce_int(settings.get("stravaSyncDays"), 14)
+            c1, c2, c3 = st.columns([2, 2, 1.2])
+            if c1.button(
+                f"Synchroniser les {days} derniers jours",
+                type="primary",
+                key="mod_strava_sync",
+                use_container_width=True,
+            ):
+                try:
+                    with st.spinner("Synchronisation Strava..."):
+                        imported = strava_svc.sync_last_n_days(athlete_id, days)
+                    stats = strava_svc.last_sync_stats or {}
+                    dups = int(stats.get("duplicates_skipped", 0))
+                    if imported:
+                        api.events.publish(
+                            ActivitiesImported(
+                                athlete_id=athlete_id,
+                                activity_ids=tuple(imported),
+                                source="strava_api",
+                            )
+                        )
+                        extra = f" ({dups} doublon(s) Garmin/Strava évité(s))" if dups else ""
+                        st.success(f"{len(imported)} activité(s) Strava synchronisée(s){extra}.")
+                        st.cache_data.clear()
+                    elif dups:
+                        st.info(f"Aucune nouvelle activité ({dups} doublon(s) déjà présent(s) via Garmin).")
+                    else:
+                        st.info("Aucune nouvelle activité Strava.")
+                except StravaApiError as exc:
+                    st.error(exc.user_message)
+                except Exception as exc:
+                    st.error(f"La synchronisation Strava a échoué : {exc}")
+            if c2.button(
+                "Reconstruire depuis le cache Strava",
+                key="mod_strava_rebuild",
+                use_container_width=True,
+            ):
+                try:
+                    with st.spinner("Reconstruction depuis le cache..."):
+                        rebuilt = strava_svc.rebuild_from_cache(athlete_id)
+                    st.success(f"{len(rebuilt)} activité(s) reconstruite(s) depuis le cache.")
+                    st.cache_data.clear()
+                except Exception as exc:
+                    st.error(f"Reconstruction cache Strava impossible : {exc}")
+            if c3.button("Déconnecter", key="mod_strava_disconnect", use_container_width=True):
+                strava_svc.disconnect(athlete_id)
+                st.toast("Session Strava déconnectée.")
+                st.rerun()
+
+    st.divider()
     st.markdown("#### Archive GDPR Strava (ZIP)")
     st.caption("Importe l'historique officiel « Download Your Data » en fusion sans doublons.")
     archive_file = st.file_uploader("ZIP d'archive Strava", type=["zip"], key="mod_strava_zip")
@@ -54,45 +150,3 @@ def render_strava_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
             st.cache_data.clear()
         except Exception as exc:
             st.error(f"Import archive Strava impossible : {exc}")
-
-    st.markdown("#### Synchronisation API Strava")
-    cfg = api.config
-    missing = [
-        k
-        for k, v in (
-            ("STRAVA_CLIENT_ID", cfg.strava_client_id),
-            ("STRAVA_CLIENT_SECRET", cfg.strava_client_secret),
-            ("STRAVA_REDIRECT_URI", cfg.strava_redirect_uri),
-            ("ENCRYPTION_KEY", cfg.encryption_key),
-        )
-        if not v
-    ]
-    if missing:
-        st.info(f"Variables `.env` manquantes pour l'API Strava : {', '.join(missing)}.")
-        return
-
-    strava_svc = StravaService(storage=api.store, config=cfg)
-    tokens = TokensRepo(api.store).list(athleteId=athlete_id)
-    connected = not tokens.empty and "provider" in tokens.columns and (tokens["provider"] == "strava").any()
-    if not connected:
-        auth_url = strava_svc.authorization_url(state=athlete_id, approval_prompt="auto")
-        st.link_button("Connecter Strava (OAuth)", auth_url)
-        return
-
-    settings = SettingsRepo(api.store).get("coach-1") or {}
-    days = coerce_int(settings.get("stravaSyncDays"), 14)
-    c1, c2 = st.columns(2)
-    if c1.button(f"Synchroniser les {days} derniers jours", type="primary", key="mod_strava_sync"):
-        with st.spinner("Synchronisation Strava..."):
-            imported = strava_svc.sync_last_n_days(athlete_id, days)
-        if imported:
-            api.events.publish(
-                ActivitiesImported(athlete_id=athlete_id, activity_ids=tuple(imported), source="strava_api")
-            )
-            st.success(f"{len(imported)} activité(s) Strava synchronisée(s).")
-        else:
-            st.info("Aucune nouvelle activité Strava.")
-    if c2.button("Reconstruire depuis le cache Strava", key="mod_strava_rebuild"):
-        with st.spinner("Reconstruction depuis le cache..."):
-            rebuilt = strava_svc.rebuild_from_cache(athlete_id)
-        st.success(f"{len(rebuilt)} activité(s) reconstruite(s) depuis le cache.")
