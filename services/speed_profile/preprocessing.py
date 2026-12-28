@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import pandas as pd
 
-from utils.series_filters import filter_series_outliers
 from utils import timeseries_preprocessing as ts_pre
+from utils.series_filters import filter_series_outliers
 
 
 def moving_average(df: pd.DataFrame, window_size: int, col: str) -> pd.DataFrame:

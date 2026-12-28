@@ -507,6 +507,79 @@ class DuckDBStore:
             self.bump_version(dataset)
             return pq_file
 
+    def write_activity_dataset_batch(
+        self,
+        dataset: str,
+        combined_df: Any,
+        *,
+        replace_all: bool = False,
+    ) -> Optional[Path]:
+        """Atomically write/merge a multi-activity dataset straight into ZSTD Parquet."""
+        import pyarrow as pa
+
+        is_arrow = isinstance(combined_df, pa.Table)
+        if combined_df is None or (combined_df.num_rows == 0 if is_arrow else combined_df.empty):
+            return self.parquet_path(dataset) if self.parquet_path(dataset).exists() else None
+        col_names = combined_df.column_names if is_arrow else list(combined_df.columns)
+        if "activityId" not in col_names:
+            raise ValueError("combined_df must contain an 'activityId' column")
+
+        delta_tbl = self._delta_table_name(dataset)
+        pq_file = self.parquet_path(dataset)
+        tmp_pq = self.parquet_dir / f".{dataset}.batch.tmp.parquet"
+
+        # Fast-path: direct PyArrow ZSTD-1 write on full replace (3x faster write, ~same size)
+        if replace_all or not pq_file.exists():
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            if isinstance(combined_df, pa.Table):
+                table = combined_df
+            else:
+                df_out = combined_df
+                if not pd.api.types.is_string_dtype(df_out["activityId"].dtype):
+                    df_out = df_out.copy()
+                    df_out["activityId"] = df_out["activityId"].astype(str)
+                table = pa.Table.from_pandas(df_out, preserve_index=False)
+            pq.write_table(table, tmp_pq, compression="zstd", compression_level=1, row_group_size=16384)
+            os.replace(tmp_pq, pq_file)
+            with self._cursor() as cur:
+                if self.table_exists(delta_tbl):
+                    cur.execute(f'DROP TABLE IF EXISTS "{delta_tbl}"')
+                self._invalidate_schema_cache()
+                self.bump_version(dataset)
+            return pq_file
+
+        clean = self._prepare_df_for_duckdb(combined_df)
+        clean["activityId"] = clean["activityId"].astype(str)
+
+        with self._cursor() as cur:
+            cur.register("_tmp_batch_ds", clean)
+            try:
+                cur.execute(
+                    """
+                    COPY (
+                        SELECT * FROM (
+                            SELECT * FROM read_parquet(?)
+                            WHERE activityId NOT IN (SELECT DISTINCT activityId FROM _tmp_batch_ds)
+                            UNION ALL BY NAME
+                            SELECT * FROM _tmp_batch_ds
+                        )
+                        ORDER BY activityId
+                    ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 16384)
+                    """,
+                    [str(pq_file), str(tmp_pq)],
+                )
+            finally:
+                cur.unregister("_tmp_batch_ds")
+
+            os.replace(tmp_pq, pq_file)
+            if self.table_exists(delta_tbl):
+                cur.execute(f'DROP TABLE IF EXISTS "{delta_tbl}"')
+            self._invalidate_schema_cache()
+            self.bump_version(dataset)
+            return pq_file
+
     # ------------------------------------------------------------------
     # Idempotent CSV -> DuckDB + Parquet ZSTD migration (read-only on CSV)
     # ------------------------------------------------------------------

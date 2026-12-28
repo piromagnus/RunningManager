@@ -23,7 +23,7 @@ from services.timeseries_service import TimeseriesService
 
 
 def _make_hr_service(api: Any) -> HrZonesService:
-    return HrZonesService(storage=api.store, ts_service=TimeseriesService(api.store))
+    return HrZonesService(storage=api.store, ts_service=TimeseriesService(api.config, storage=api.store))
 
 
 def render_activity_hr_zones_tab(api: Any, ctx: Dict[str, Any]) -> None:

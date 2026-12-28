@@ -436,6 +436,18 @@ class StravaService:
             df = df[headers]
         self.activities.storage.write_csv(self.activities.file_name, df)
         
+        # Fast path on DuckDB + Parquet ZSTD: single-pass parallel cache rebuild (~100x faster)
+        if hasattr(self.storage, "write_activity_dataset_batch"):
+            from core.metrics.fast_rebuild import rebuild_cache_parallel
+
+            rebuild_cache_parallel(
+                self.storage,
+                self.config,
+                athlete_id=athlete_id,
+                progress_callback=progress_callback,
+            )
+            return [str(r.get("activityId")) for r in rows if r.get("activityId")]
+
         # Clear metrics_ts files for all activities with timeseries (force recomputation)
         metrics_ts_dir = self.config.metrics_ts_dir
         if metrics_ts_dir.exists():

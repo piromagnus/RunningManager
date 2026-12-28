@@ -5,15 +5,130 @@ SPDX-License-Identifier: GPL-3.0-or-later
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
 
-from services.speed_profile import preprocessing, profile_computation
+from services.speed_profile import hr_speed_analysis, preprocessing, profile_computation
+from utils.constants import PROFILE_WINDOW_SIZES
 
 if TYPE_CHECKING:
     from services.speed_profile_service import SpeedProfileResult, SpeedProfileService
+
+
+def compute_activity_bundle(
+    ts_df: pd.DataFrame,
+    *,
+    n_clusters: int = 7,
+    window_sizes: Optional[List[int]] = None,
+) -> Dict[str, Any]:
+    """Single-pass in-memory computation of metrics_ts + speed_profil + HR smooth data.
+
+    Reads nothing from disk and preprocesses `ts_df` exactly once (eliminating the
+    3x redundant CSV read + 3x redundant `preprocess_timeseries` in legacy paths).
+    """
+    if ts_df is None or ts_df.empty:
+        return {}
+
+    windows = window_sizes if window_sizes is not None else PROFILE_WINDOW_SIZES
+    has_gps = (
+        "lat" in ts_df.columns
+        and "lon" in ts_df.columns
+        and not ts_df["lat"].isna().all()
+        and not ts_df["lon"].isna().all()
+    )
+    df_processed = preprocessing.preprocess_timeseries(ts_df) if has_gps else pd.DataFrame()
+
+    # Fallback for HR-only / indoor activities using paceKmh directly
+    df_for_hr = df_processed
+    needs_fallback = df_for_hr.empty or "speed_km_h" not in df_for_hr.columns
+    if needs_fallback and "paceKmh" in ts_df.columns and "hr" in ts_df.columns:
+        fb = ts_df.copy()
+        fb["speed_km_h"] = pd.to_numeric(fb["paceKmh"], errors="coerce")
+        fb = fb.dropna(subset=["speed_km_h", "hr"])
+        fb = fb[fb["speed_km_h"] > 0]
+        if not fb.empty:
+            fb = preprocessing.time_from_timestamp(fb)
+            fb = preprocessing.duration(fb)
+            df_for_hr = fb[fb["speed_km_h"] < 40].reset_index(drop=True)
+
+    # 1. Elevation + Minetti speed_eq + speed_profil (from single df_processed!)
+    metrics_ts_df: Optional[pd.DataFrame] = None
+    speed_profile_df: Optional[pd.DataFrame] = None
+    if not df_processed.empty:
+        df_elev = preprocessing.moving_average(df_processed, window_size=10, col="grade")
+        df_elev = profile_computation.compute_speed_eq_column(df_elev)
+        if "speed_eq_km_h" in df_elev.columns:
+            df_elev = preprocessing.moving_average(df_elev, window_size=10, col="speed_eq_km_h")
+            df_elev = df_elev.rename(columns={"speed_eq_km_h_ma_10": "speedeq_smooth"})
+
+        cols = [
+            c
+            for c in (
+                "cumulated_distance",
+                "cumulated_duration_seconds",
+                "elevationM_ma_5",
+                "grade_ma_10",
+                "speed_km_h",
+                "speedeq_smooth",
+                "hr",
+            )
+            if c in df_elev.columns
+        ]
+        if cols:
+            metrics_ts_df = df_elev[cols].copy()
+
+        speed_profile_df = profile_computation.compute_max_speed_profiles(df_elev, windows)
+        if speed_profile_df.empty:
+            speed_profile_df = None
+
+    # 2. HR vs Speed shift + cluster analysis (reusing df_for_hr without re-reading!)
+    best_offset = 0
+    best_corr = 0.0
+    hr_block: Optional[pd.DataFrame] = None
+    if not df_for_hr.empty and "hr" in df_for_hr.columns and "speed_km_h" in df_for_hr.columns:
+        best_offset, best_corr = hr_speed_analysis.compute_hr_speed_shift(df_for_hr)
+        df_flt = df_for_hr[df_for_hr["hr"] > 120].reset_index(drop=True)
+        if not df_flt.empty:
+            df_flt = preprocessing.moving_average(df_flt, window_size=10, col="hr")
+            df_flt = preprocessing.moving_average(df_flt, window_size=10, col="speed_km_h")
+            df_flt = df_flt.rename(columns={"hr_ma_10": "hr_smooth", "speed_km_h_ma_10": "speed_smooth"})
+            df_flt["hr_shifted"] = df_flt["hr_smooth"].shift(best_offset)
+            clusters, *_ = hr_speed_analysis.cluster_based_analysis(df_flt, best_offset, n_clusters)
+            min_len = len(df_flt)
+            data: Dict[str, Any] = {
+                "hr_smooth": df_flt["hr_smooth"].to_numpy()[:min_len],
+                "speed_smooth": df_flt["speed_smooth"].to_numpy()[:min_len],
+                "hr_shifted": df_flt["hr_shifted"].to_numpy()[:min_len],
+            }
+            if clusters is not None and len(clusters) >= min_len:
+                data["cluster"] = clusters[:min_len]
+            hr_block = pd.DataFrame(data)
+
+    # Merge HR columns onto metrics_ts_df (same padding convention as legacy compute_and_save_elevation_metrics)
+    if metrics_ts_df is not None and hr_block is not None:
+        n_target = len(metrics_ts_df)
+        n_hr = len(hr_block)
+        for col in ("hr_smooth", "speed_smooth", "hr_shifted", "cluster"):
+            if col not in hr_block.columns:
+                continue
+            vals = hr_block[col].to_numpy()
+            if n_hr <= n_target:
+                padded = np.full(n_target, np.nan, dtype=np.float64)
+                padded[:n_hr] = vals.astype(np.float64)
+                metrics_ts_df[col] = padded
+            else:
+                metrics_ts_df[col] = vals[:n_target]
+    elif metrics_ts_df is None and hr_block is not None:
+        metrics_ts_df = hr_block
+
+    return {
+        "metrics_ts_df": metrics_ts_df,
+        "speed_profile_df": speed_profile_df,
+        "hr_speed_shift": int(best_offset),
+        "hr_speed_corr": float(best_corr),
+    }
 
 
 def save_metrics_ts(

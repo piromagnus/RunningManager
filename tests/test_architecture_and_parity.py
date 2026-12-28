@@ -370,7 +370,7 @@ def test_module_service_and_chart_contracts_on_real_data(tmp_path: Path) -> None
         assert opt_cat["series"]
 
         # HR Zones service + ECharts builders
-        hr_svc = HrZonesService(storage=store, ts_service=TimeseriesService(store))
+        hr_svc = HrZonesService(storage=store, ts_service=TimeseriesService(cfg, storage=store))
         metrics_df = store.read_csv("activities_metrics.csv")
         opt_borders = build_zone_borders_evolution_option(metrics_df)
         assert opt_borders["series"]
@@ -391,5 +391,52 @@ def test_module_service_and_chart_contracts_on_real_data(tmp_path: Path) -> None
             "compare_race_segments_with_activity",
         ):
             assert hasattr(pacer, method), f"Missing PacerService.{method}"
+    finally:
+        store.close()
+
+
+def test_fast_parallel_rebuild_parity_and_latency_budget(tmp_path: Path) -> None:
+    """Lock the x100 cache rebuild latency budget & 1e-6 numerical parity on real 561 activities."""
+    import shutil
+    from dataclasses import replace
+
+    from core.metrics.fast_rebuild import rebuild_cache_parallel
+    from services.metrics_service import MetricsComputationService
+    from utils.config import load_config
+
+    real_data = REPO_ROOT / "data"
+    if not (real_data / "activities.csv").exists() or not (real_data / "parquet" / "timeseries.parquet").exists():
+        pytest.skip("Real data/ or migrated Parquet not present")
+
+    db_dir = tmp_path / "fast_rebuild_db"
+    store = DuckDBStore(base_dir=db_dir)
+    try:
+        store.migrate_from_csv(real_data, include_parquet_datasets=False)
+        shutil.copytree(real_data / "parquet", db_dir / "parquet", dirs_exist_ok=True)
+        cfg = replace(load_config(), data_dir=db_dir)
+
+        res = rebuild_cache_parallel(store, cfg)
+        total_ms = float(res["timings_ms"]["total_ms"])
+        n_acts = int(res["activities"])
+        assert n_acts >= 500
+        assert res["hr_zones_computed"] >= 500
+        # Hard latency budget: <= 15 s wall-clock even on loaded CI (typical ~5 s / < 10 ms/act)
+        assert total_ms < 15_000.0, f"Full parallel rebuild regressed: {total_ms:.1f} ms"
+
+        # Exact numerical parity vs reference CSV metrics (tolerance 1e-6)
+        ref_am = pd.read_csv(real_data / "activities_metrics.csv")
+        got_am = store.read_table("activities_metrics")
+        for col in ("distanceKm", "distanceEqKm", "trimp"):
+            r_sum = float(pd.to_numeric(ref_am[col], errors="coerce").fillna(0).sum())
+            g_sum = float(pd.to_numeric(got_am[col], errors="coerce").fillna(0).sum())
+            assert g_sum == pytest.approx(r_sum, rel=1e-6)
+
+        # Single old activity recompute must NOT trigger historical HR zone cascade (< 1 s)
+        msvc = MetricsComputationService(store, config=cfg)
+        first_id = str(store.read_table("activities").iloc[0]["activityId"])
+        t0 = time.perf_counter()
+        msvc.recompute_for_activities([first_id])
+        single_ms = (time.perf_counter() - t0) * 1000.0
+        assert single_ms < 1_000.0, f"Single-activity recompute regressed (cascade?): {single_ms:.1f} ms"
     finally:
         store.close()

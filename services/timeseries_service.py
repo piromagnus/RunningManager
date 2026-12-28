@@ -5,8 +5,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import pandas as pd
 
@@ -16,9 +15,17 @@ from utils.config import Config
 @dataclass
 class TimeseriesService:
     config: Config
+    storage: Optional[Any] = None
 
     def load(self, activity_id: str) -> Optional[pd.DataFrame]:
-        """Return the activity timeseries DataFrame if available."""
+        """Return the activity timeseries DataFrame (Parquet/DuckDB first, CSV fallback)."""
+        if self.storage is not None and hasattr(self.storage, "read_activity_dataset"):
+            try:
+                df = self.storage.read_activity_dataset("timeseries", str(activity_id))
+                if df is not None and not df.empty:
+                    return df
+            except Exception:
+                pass
         path = self.config.timeseries_dir / f"{activity_id}.csv"
         if not path.exists():
             return None
@@ -31,11 +38,14 @@ class TimeseriesService:
         return df
 
     def load_metrics_ts(self, activity_id: str) -> Optional[pd.DataFrame]:
-        """Return the cached metrics timeseries DataFrame if available.
-        
-        The metrics_ts files contain preprocessed data like speedeq_smooth,
-        grade_ma_10, elevationM_ma_5, cumulated_distance, etc.
-        """
+        """Return the cached metrics timeseries DataFrame (Parquet/DuckDB first, CSV fallback)."""
+        if self.storage is not None and hasattr(self.storage, "read_activity_dataset"):
+            try:
+                df = self.storage.read_activity_dataset("metrics_ts", str(activity_id))
+                if df is not None and not df.empty:
+                    return df
+            except Exception:
+                pass
         path = self.config.metrics_ts_dir / f"{activity_id}.csv"
         if not path.exists():
             return None

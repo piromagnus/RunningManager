@@ -61,7 +61,7 @@ class MetricsComputationService:
         self.planner = PlannerService(self.storage)
         self.config = self.config or load_config()
         self.speed_profile_service = self.speed_profile_service or SpeedProfileService(self.config)
-        self.timeseries_service = self.timeseries_service or TimeseriesService(self.config)
+        self.timeseries_service = self.timeseries_service or TimeseriesService(self.config, storage=self.storage)
         self.lap_metrics_service = self.lap_metrics_service or LapMetricsService(self.storage, self.config)
         self._hr_zones_service_override = self.hr_zones_service
         self._bike_eq_cache: Optional[Tuple[float, float, float]] = None
@@ -70,6 +70,14 @@ class MetricsComputationService:
     # ------------------------------------------------------------------
     # Public API
     def recompute_all(self, athlete_id: Optional[str] = None) -> None:
+        if (
+            self._hr_zones_service_override is None
+            and hasattr(self.storage, "write_activity_dataset_batch")
+        ):
+            from core.metrics.fast_rebuild import rebuild_cache_parallel
+
+            rebuild_cache_parallel(self.storage, self.config, athlete_id=athlete_id)
+            return
         athlete_ids = list(self._target_athletes(athlete_id))
         activity_ids = self._activity_ids_for_athletes(athlete_ids)
         self._ensure_dependencies(activity_ids)
@@ -77,6 +85,14 @@ class MetricsComputationService:
         self._ensure_hr_zones(activity_ids)
 
     def recompute_athlete(self, athlete_id: str) -> None:
+        if (
+            self._hr_zones_service_override is None
+            and hasattr(self.storage, "write_activity_dataset_batch")
+        ):
+            from core.metrics.fast_rebuild import rebuild_cache_parallel
+
+            rebuild_cache_parallel(self.storage, self.config, athlete_id=athlete_id)
+            return
         activity_ids = self._activity_ids_for_athletes([athlete_id])
         self._ensure_dependencies(activity_ids)
         self._recompute_for_athletes([athlete_id], replace_all=False)
@@ -150,12 +166,50 @@ class MetricsComputationService:
             )
             impacted_start_date = self._resolve_impacted_start_date(athlete_subset, new_metrics_df)
 
-            # Upsert new activity metrics into existing table
+            # Upsert new activity metrics into existing table while preserving existing HR zone borders
+            # (prevents wiping valid borders on an older activity and triggering a full historical cascade).
             if not new_metrics_df.empty:
-                existing_metrics = self.activity_metrics.list()
+                existing_metrics = self.storage.read_csv(self.activity_metrics.file_name)
                 if existing_metrics.empty:
                     merged_metrics = new_metrics_df
                 else:
+                    zone_cols = [
+                        c
+                        for c in (
+                            "hrZone_z1_upper",
+                            "hrZone_z2_upper",
+                            "hrZone_z3_upper",
+                            "hrZone_z4_upper",
+                            "hrZone_gmm_sample_count",
+                            "hrZone_gmm_fit_date",
+                            "hrZone_zone_count",
+                        )
+                        if c in existing_metrics.columns
+                    ]
+                    if zone_cols:
+                        prev_rows = existing_metrics[
+                            existing_metrics["activityId"].astype(str).isin(activity_id_set)
+                        ][["activityId", *zone_cols]].drop_duplicates(subset=["activityId"])
+                        if not prev_rows.empty:
+                            prev_map = prev_rows.set_index(prev_rows["activityId"].astype(str))
+                            new_metrics_df = new_metrics_df.copy()
+                            for zc in zone_cols:
+                                if zc not in new_metrics_df.columns:
+                                    new_metrics_df[zc] = pd.Series(
+                                        [None] * len(new_metrics_df),
+                                        index=new_metrics_df.index,
+                                        dtype="object",
+                                    )
+                                elif not pd.api.types.is_object_dtype(new_metrics_df[zc].dtype):
+                                    new_metrics_df[zc] = new_metrics_df[zc].astype("object")
+                            for r_idx, r in new_metrics_df.iterrows():
+                                aid_key = str(r.get("activityId") or "")
+                                if aid_key in prev_map.index:
+                                    for zc in zone_cols:
+                                        cur_val = new_metrics_df.at[r_idx, zc]
+                                        if pd.isna(cur_val) or str(cur_val).strip() == "":
+                                            new_metrics_df.at[r_idx, zc] = prev_map.at[aid_key, zc]
+
                     # Remove existing rows for these activity IDs
                     existing_metrics = existing_metrics[
                         ~existing_metrics["activityId"].astype(str).isin(activity_id_set)
@@ -163,7 +217,8 @@ class MetricsComputationService:
                     merged_metrics = pd.concat(
                         [existing_metrics, new_metrics_df], ignore_index=True
                     )
-                merged_metrics = merged_metrics[self.activity_metrics.headers]
+                extra_cols = [c for c in merged_metrics.columns if c not in self.activity_metrics.headers]
+                merged_metrics = merged_metrics[[*self.activity_metrics.headers, *extra_cols]]
                 self.storage.write_csv(self.activity_metrics.file_name, merged_metrics)
 
             # Refresh daily/weekly from earliest impacted date (with rolling context for daily).
@@ -367,36 +422,47 @@ class MetricsComputationService:
                 pass
 
     def _ensure_hr_zones(self, activity_ids: Sequence[str]) -> None:
-        """Backfill HR zone borders from the earliest impacted date per athlete."""
+        """Backfill HR zone borders only for impacted activities that lack valid borders."""
         if not activity_ids:
             return
         activities_df = self.activities.list()
         if activities_df.empty or "activityId" not in activities_df.columns:
             return
-        subset = activities_df[
-            activities_df["activityId"].astype(str).isin({str(activity_id) for activity_id in activity_ids})
-        ]
+        wanted_ids = {str(activity_id) for activity_id in activity_ids}
+        subset = activities_df[activities_df["activityId"].astype(str).isin(wanted_ids)]
         if subset.empty or "athleteId" not in subset.columns:
             return
-        earliest_per_athlete: dict[str, dt.date] = {}
+        bounds_per_athlete: dict[str, tuple[dt.date, dt.date]] = {}
+        ids_per_athlete: dict[str, set[str]] = {}
         for _, row in subset.iterrows():
             athlete_id = str(row.get("athleteId") or "").strip()
+            aid = str(row.get("activityId") or "").strip()
             activity_date = to_date(row.get("startTime"))
             if not athlete_id or activity_date is None:
                 continue
-            current = earliest_per_athlete.get(athlete_id)
-            if current is None or activity_date < current:
-                earliest_per_athlete[athlete_id] = activity_date
-        if not earliest_per_athlete:
+            ids_per_athlete.setdefault(athlete_id, set()).add(aid)
+            cur = bounds_per_athlete.get(athlete_id)
+            if cur is None:
+                bounds_per_athlete[athlete_id] = (activity_date, activity_date)
+            else:
+                bounds_per_athlete[athlete_id] = (min(cur[0], activity_date), max(cur[1], activity_date))
+        if not bounds_per_athlete:
             return
         zone_service = self._zone_service()
-        for athlete_id, from_date in earliest_per_athlete.items():
-            if not self._needs_zone_backfill(athlete_id, from_date):
+        is_small_subset = len(wanted_ids) <= 5
+        for athlete_id, (from_date, to_d) in bounds_per_athlete.items():
+            target_set = ids_per_athlete.get(athlete_id, set())
+            if not self._needs_zone_backfill(
+                athlete_id,
+                from_date,
+                target_activity_ids=target_set if is_small_subset else None,
+            ):
                 continue
             try:
                 zone_service.backfill_borders_from_date(
                     athlete_id=athlete_id,
                     from_date=from_date,
+                    to_date=to_d if is_small_subset else None,
                 )
             except Exception:
                 pass
@@ -419,7 +485,13 @@ class MetricsComputationService:
         window_days = max(1, safe_int(settings.get("hrZoneWindowDays"), 90))
         return zone_count, window_days
 
-    def _needs_zone_backfill(self, athlete_id: str, from_date: dt.date) -> bool:
+    def _needs_zone_backfill(
+        self,
+        athlete_id: str,
+        from_date: dt.date,
+        *,
+        target_activity_ids: Optional[set[str]] = None,
+    ) -> bool:
         metrics_df = self.storage.read_csv("activities_metrics.csv")
         if metrics_df.empty or "athleteId" not in metrics_df.columns:
             return False
@@ -428,10 +500,15 @@ class MetricsComputationService:
         working = metrics_df[metrics_df["athleteId"].astype(str) == str(athlete_id)].copy()
         if working.empty:
             return False
-        working["startDate"] = pd.to_datetime(working["startDate"], errors="coerce").dt.date
-        working = working[working["startDate"].notna() & (working["startDate"] >= from_date)]
-        if working.empty:
-            return False
+        if target_activity_ids is not None and "activityId" in working.columns:
+            working = working[working["activityId"].astype(str).isin(target_activity_ids)]
+            if working.empty:
+                return False
+        else:
+            working["startDate"] = pd.to_datetime(working["startDate"], errors="coerce").dt.date
+            working = working[working["startDate"].notna() & (working["startDate"] >= from_date)]
+            if working.empty:
+                return False
         z1 = pd.to_numeric(working["hrZone_z1_upper"], errors="coerce")
         return bool(z1.isna().any())
 
@@ -568,10 +645,22 @@ class MetricsComputationService:
         start_date: dt.date,
     ) -> pd.DataFrame:
         cutoff_week_start = iso_week_start(start_date).date()
+        # Filter inputs to >= cutoff_week_start before aggregating (avoids re-aggregating years of untouched weeks)
+        if not actual_metrics_df.empty and "startDate" in actual_metrics_df.columns:
+            a_dates = pd.to_datetime(actual_metrics_df["startDate"], errors="coerce").dt.date
+            actual_slice = actual_metrics_df[a_dates.isna() | (a_dates >= cutoff_week_start)]
+        else:
+            actual_slice = actual_metrics_df
+        if not planned_metrics_df.empty and "date" in planned_metrics_df.columns:
+            p_dates = pd.to_datetime(planned_metrics_df["date"], errors="coerce").dt.date
+            planned_slice = planned_metrics_df[p_dates.isna() | (p_dates >= cutoff_week_start)]
+        else:
+            planned_slice = planned_metrics_df
+
         recomputed_full = self._build_weekly_metrics(
             athlete_id=athlete_id,
-            actual_metrics_df=actual_metrics_df,
-            planned_metrics_df=planned_metrics_df,
+            actual_metrics_df=actual_slice,
+            planned_metrics_df=planned_slice,
         )
         if recomputed_full.empty:
             recomputed_tail = pd.DataFrame(columns=self.weekly_repo.headers)
@@ -705,33 +794,30 @@ class MetricsComputationService:
             else:
                 distance_eq_km = self.planner.compute_distance_eq_km(distance_km, ascent_m)
 
-            # Compute HR speed shift if timeseries exists
-            hr_speed_shift = ""
-            has_timeseries = row.get("hasTimeseries")
-            if has_timeseries:
-                try:
-                    ts_path = self.storage.base_dir / "timeseries" / f"{activity_id}.csv"
-                    if ts_path.exists():
-                        ts_df = pd.read_csv(ts_path)
-                        # Check for required HR column
-                        if not ts_df.empty and "hr" in ts_df.columns:
-                            # Try preprocessing (requires lat/lon for distance-based speed)
-                            # If GPS data missing, fall back to using paceKmh directly
+            # Compute HR speed shift if timeseries exists (reuse precomputed cache when available)
+            hr_speed_shift: Any = ""
+            pre_shifts = getattr(self, "_precomputed_hr_shift", None)
+            if pre_shifts is not None and activity_id in pre_shifts:
+                hr_speed_shift = int(pre_shifts[activity_id])
+            else:
+                has_timeseries = row.get("hasTimeseries")
+                if has_timeseries:
+                    try:
+                        ts_df = self.timeseries_service.load(activity_id)
+                        if ts_df is not None and not ts_df.empty and "hr" in ts_df.columns:
                             if "lat" in ts_df.columns and "lon" in ts_df.columns:
                                 ts_df = self.speed_profile_service.preprocess_timeseries(ts_df)
                                 if not ts_df.empty and "hr" in ts_df.columns and "speed_km_h" in ts_df.columns:
                                     offset, _ = self.speed_profile_service.compute_hr_speed_shift(ts_df)
                                     hr_speed_shift = int(offset)
                             elif "paceKmh" in ts_df.columns:
-                                # Use paceKmh directly - it's already speed in km/h
-                                # Create a temporary speed_km_h column for compatibility
                                 ts_df = ts_df.copy()
                                 ts_df["speed_km_h"] = ts_df["paceKmh"]
                                 if not ts_df.empty and "hr" in ts_df.columns:
                                     offset, _ = self.speed_profile_service.compute_hr_speed_shift(ts_df)
                                     hr_speed_shift = int(offset)
-                except Exception:
-                    hr_speed_shift = ""
+                    except Exception:
+                        hr_speed_shift = ""
 
             rows.append(
                 {
@@ -1185,25 +1271,29 @@ class MetricsComputationService:
         self._ski_eq_cache = (float(dist), float(asc), float(desc))
         return self._ski_eq_cache
 
+    def _activity_descent_m(self, activity_id: str) -> float:
+        """Compute total descent (m) from precomputed cache or DuckDB/Parquet/CSV timeseries."""
+        pre_desc = getattr(self, "_precomputed_descent_m", None)
+        if pre_desc is not None and activity_id in pre_desc:
+            return float(pre_desc[activity_id])
+        try:
+            ts = self.timeseries_service.load(activity_id)
+            if ts is not None and not ts.empty and "elevationM" in ts.columns:
+                elevation = pd.to_numeric(ts["elevationM"], errors="coerce").ffill()
+                diffs = elevation.diff()
+                if diffs is not None and not diffs.empty:
+                    return float((-diffs[diffs < 0].sum()) if (diffs < 0).any() else 0.0)
+        except Exception:
+            return 0.0
+        return 0.0
+
     def _compute_bike_distance_eq(
         self, activity_id: str, distance_km: float, ascent_m: float
     ) -> float:
         dist_f, asc_f, desc_f = self._bike_eq_factors()
         distance = max(float(distance_km or 0.0), 0.0)
         ascent = max(float(ascent_m or 0.0), 0.0)
-        descent = 0.0
-        if desc_f > 0 and activity_id:
-            ts_path = self.storage.base_dir / "timeseries" / f"{activity_id}.csv"
-            if ts_path.exists():
-                try:
-                    ts = pd.read_csv(ts_path)
-                    if "elevationM" in ts.columns:
-                        elevation = pd.to_numeric(ts["elevationM"], errors="coerce").ffill()
-                        diffs = elevation.diff()
-                        if diffs is not None and not diffs.empty:
-                            descent = float((-diffs[diffs < 0].sum()) if (diffs < 0).any() else 0.0)
-                except Exception:
-                    descent = 0.0
+        descent = self._activity_descent_m(activity_id) if (desc_f > 0 and activity_id) else 0.0
         return distance * dist_f + ascent * asc_f + descent * desc_f
 
     def _compute_ski_distance_eq(
@@ -1212,19 +1302,7 @@ class MetricsComputationService:
         dist_f, asc_f, desc_f = self._ski_eq_factors()
         distance = max(float(distance_km or 0.0), 0.0)
         ascent = max(float(ascent_m or 0.0), 0.0)
-        descent = 0.0
-        if desc_f > 0 and activity_id:
-            ts_path = self.storage.base_dir / "timeseries" / f"{activity_id}.csv"
-            if ts_path.exists():
-                try:
-                    ts = pd.read_csv(ts_path)
-                    if "elevationM" in ts.columns:
-                        elevation = pd.to_numeric(ts["elevationM"], errors="coerce").ffill()
-                        diffs = elevation.diff()
-                        if diffs is not None and not diffs.empty:
-                            descent = float((-diffs[diffs < 0].sum()) if (diffs < 0).any() else 0.0)
-                except Exception:
-                    descent = 0.0
+        descent = self._activity_descent_m(activity_id) if (desc_f > 0 and activity_id) else 0.0
         return distance * dist_f + ascent * asc_f + descent * desc_f
 
     def _planned_segments(

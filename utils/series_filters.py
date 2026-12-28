@@ -47,15 +47,17 @@ def filter_series_outliers(
     else:
         reference = result[reference_col]
         if is_datetime64_any_dtype(reference) or reference.dtype == "object":
-            reference = pd.to_datetime(reference, errors="coerce", utc=True)
+            ref_dt = pd.to_datetime(reference, errors="coerce", utc=True)
             if isinstance(window, (pd.Timedelta, str)):
-                window_span = pd.to_timedelta(window).value
+                window_span = float(pd.to_timedelta(window).total_seconds())
             else:
-                window_span = float(window) * 1e9
-            # Keep NaT as NaN after conversion to integer nanoseconds.
-            ref_dt = reference
-            reference = ref_dt.astype("int64")
-            reference = reference.where(ref_dt.notna(), np.nan)
+                window_span = float(window)
+            # Unit-agnostic float seconds (handles ns, us from Parquet, ms, s identically!)
+            ref_min = ref_dt.min()
+            if pd.isna(ref_min):
+                reference = pd.Series(np.nan, index=result.index, dtype="float64")
+            else:
+                reference = (ref_dt - ref_min).dt.total_seconds().astype("float64")
         else:
             reference = pd.to_numeric(reference, errors="coerce")
             window_span = float(window)
@@ -74,37 +76,64 @@ def filter_series_outliers(
     positions_sorted = orig_positions[order]
 
     half_window = window_span / 2.0
+    n = len(values_sorted)
+    lefts = np.searchsorted(refs_sorted, refs_sorted - half_window, side="left")
+    rights = np.searchsorted(refs_sorted, refs_sorted + half_window, side="right")
+    widths = rights - lefts
+    max_w = int(widths.max()) if n > 0 else 0
+
     replacements = values_sorted.copy()
+    if n > 0 and 0 < max_w <= 64:
+        # Vectorized 2D Hampel median/MAD in C (exact match to per-index window slicing)
+        offsets = np.arange(max_w, dtype=np.int64)[None, :]
+        idx_mat = lefts[:, None] + offsets
+        valid_cell = idx_mat < rights[:, None]
+        safe_idx = np.where(valid_cell, idx_mat, 0)
+        win_mat = np.where(valid_cell, values_sorted[safe_idx], np.nan)
 
-    for idx in range(len(values_sorted)):
-        ref_val = refs_sorted[idx]
-        left = np.searchsorted(refs_sorted, ref_val - half_window, side="left")
-        right = np.searchsorted(refs_sorted, ref_val + half_window, side="right")
-        window_vals = values_sorted[left:right]
+        medians = np.nanmedian(win_mat, axis=1)
+        mads = np.nanmedian(np.abs(win_mat - medians[:, None]), axis=1)
+        scales = 1.4826 * mads
+        diffs = np.abs(values_sorted - medians)
+        is_outlier = np.where(scales > 0, diffs > sigma * scales, diffs > 0)
+        outlier_indices = np.flatnonzero(is_outlier)
+        for idx in outlier_indices:
+            prev_val = values_sorted[idx - 1] if idx - 1 >= 0 else np.nan
+            next_val = values_sorted[idx + 1] if idx + 1 < n else np.nan
+            if not np.isnan(prev_val) and not np.isnan(next_val):
+                replacements[idx] = 0.5 * (prev_val + next_val)
+            elif not np.isnan(prev_val):
+                replacements[idx] = prev_val
+            elif not np.isnan(next_val):
+                replacements[idx] = next_val
+            else:
+                replacements[idx] = medians[idx]
+    else:
+        for idx in range(n):
+            window_vals = values_sorted[lefts[idx] : rights[idx]]
+            if len(window_vals) == 0:
+                continue
 
-        if len(window_vals) == 0:
-            continue
+            median_val = float(np.nanmedian(window_vals))
+            mad = float(np.nanmedian(np.abs(window_vals - median_val)))
+            scale = 1.4826 * mad
 
-        median_val = float(np.nanmedian(window_vals))
-        mad = float(np.nanmedian(np.abs(window_vals - median_val)))
-        scale = 1.4826 * mad
+            current_val = values_sorted[idx]
+            if scale > 0:
+                is_out = abs(current_val - median_val) > sigma * scale
+            else:
+                is_out = abs(current_val - median_val) > 0
 
-        current_val = values_sorted[idx]
-        if scale > 0:
-            is_outlier = abs(current_val - median_val) > sigma * scale
-        else:
-            is_outlier = abs(current_val - median_val) > 0
+            if not is_out:
+                continue
 
-        if not is_outlier:
-            continue
-
-        prev_val = values_sorted[idx - 1] if idx - 1 >= 0 else np.nan
-        next_val = values_sorted[idx + 1] if idx + 1 < len(values_sorted) else np.nan
-        neighbors = [val for val in (prev_val, next_val) if not pd.isna(val)]
-        if neighbors:
-            replacements[idx] = float(np.mean(neighbors))
-        else:
-            replacements[idx] = median_val
+            prev_val = values_sorted[idx - 1] if idx - 1 >= 0 else np.nan
+            next_val = values_sorted[idx + 1] if idx + 1 < n else np.nan
+            neighbors = [val for val in (prev_val, next_val) if not np.isnan(val)]
+            if neighbors:
+                replacements[idx] = float(np.mean(neighbors))
+            else:
+                replacements[idx] = median_val
 
     filtered = values.copy()
     filtered.iloc[positions_sorted] = replacements

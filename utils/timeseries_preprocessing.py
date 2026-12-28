@@ -6,7 +6,8 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from haversine import haversine
+
+_AVG_EARTH_RADIUS_KM = 6371.0088
 
 
 def moving_average(df: pd.DataFrame, window_size: int, col: str) -> pd.DataFrame:
@@ -19,14 +20,22 @@ def moving_average(df: pd.DataFrame, window_size: int, col: str) -> pd.DataFrame
 
 
 def distance(df: pd.DataFrame, lat_col: str = "lat", lon_col: str = "lon") -> pd.DataFrame:
-    """Compute the distance between consecutive points in km."""
+    """Compute the distance between consecutive points in km (vectorized Haversine)."""
     df = df.copy()
-    df["distance"] = [
-        haversine((lat1, lon1), (lat2, lon2))
-        for lat1, lon1, lat2, lon2 in zip(
-            df[lat_col].shift(), df[lon_col].shift(), df[lat_col], df[lon_col]
-        )
-    ]
+    lat = pd.to_numeric(df[lat_col], errors="coerce").to_numpy(dtype=np.float64)
+    lon = pd.to_numeric(df[lon_col], errors="coerce").to_numpy(dtype=np.float64)
+    n = len(lat)
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n > 1:
+        lat1 = np.radians(lat[:-1])
+        lon1 = np.radians(lon[:-1])
+        lat2 = np.radians(lat[1:])
+        lon2 = np.radians(lon[1:])
+        dlat = lat2 - lat1
+        dlon = lon2 - lon1
+        a = np.sin(dlat * 0.5) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon * 0.5) ** 2
+        out[1:] = 2.0 * _AVG_EARTH_RADIUS_KM * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
+    df["distance"] = out
     return df
 
 
@@ -101,10 +110,12 @@ def speed(
 def elevation(df: pd.DataFrame, elevation_col: str = "elevationM_ma_5") -> pd.DataFrame:
     """Compute elevation deltas and cumulative gain/loss."""
     df = df.copy()
-    df["elevation_difference"] = df[elevation_col].diff().fillna(0)
-    df["elevation_cumulated"] = df["elevation_difference"].cumsum()
-    df["elevation_gain"] = df["elevation_difference"].apply(lambda x: x if x > 0 else 0).cumsum()
-    df["elevation_loss"] = df["elevation_difference"].apply(lambda x: -x if x < 0 else 0).cumsum()
+    diff = pd.to_numeric(df[elevation_col], errors="coerce").diff().fillna(0.0)
+    diff_arr = diff.to_numpy(dtype=np.float64)
+    df["elevation_difference"] = diff_arr
+    df["elevation_cumulated"] = np.cumsum(diff_arr)
+    df["elevation_gain"] = np.cumsum(np.clip(diff_arr, 0.0, None))
+    df["elevation_loss"] = np.cumsum(np.clip(-diff_arr, 0.0, None))
     return df
 
 
