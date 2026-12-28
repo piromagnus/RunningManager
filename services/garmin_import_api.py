@@ -67,6 +67,7 @@ class GarminConnectResult:
     domain: str = "garmin.com"
     account_hint: str = ""
     display_name: str = ""
+    mfa_method: str = ""
     client: Any = None
     mfa_state: Any = None
 
@@ -116,41 +117,53 @@ class GarminImportService:
         password: str,
         *,
         domain: str = "garmin.com",
+        mfa_code: str | None = None,
     ) -> GarminConnectResult:
         """Authenticate via UI credentials and persist only the Fernet-encrypted OAuth token.
 
-        Passwords are never persisted to disk. If Garmin requires MFA, returns
-        `status="needs_mfa"` with the transient in-memory client & state for `complete_mfa()`.
+        Passwords are never persisted to disk. If `mfa_code` is provided upfront (e.g. TOTP
+        authenticator), passes it via `prompt_mfa`; otherwise uses `return_on_mfa=True` and
+        returns `status="needs_mfa"` with the transient session for `complete_mfa()`.
         """
         clean_email = (email or "").strip()
         clean_password = password or ""
         clean_domain = (domain or "garmin.com").strip().lower()
+        clean_mfa = (mfa_code or "").strip()
         if not clean_email or not clean_password:
             raise ValueError("L'email et le mot de passe Garmin sont requis.")
         if clean_domain not in VALID_GARMIN_DOMAINS:
             raise ValueError("Le domaine Garmin doit être garmin.com ou garmin.cn.")
 
         fernet = self._require_fernet()
-        client = self.client_factory(
-            email=clean_email,
-            password=clean_password,
-            is_cn=(clean_domain == "garmin.cn"),
-            return_on_mfa=True,
-        )
+        client_kwargs: dict[str, Any] = {
+            "email": clean_email,
+            "password": clean_password,
+            "is_cn": (clean_domain == "garmin.cn"),
+        }
+        if clean_mfa:
+            client_kwargs["prompt_mfa"] = lambda: clean_mfa
+            client_kwargs["return_on_mfa"] = False
+        else:
+            client_kwargs["return_on_mfa"] = True
+
+        client = self.client_factory(**client_kwargs)
         result = client.login()
         account_hint = redact(clean_email)
 
         if isinstance(result, tuple) and len(result) == 2 and result[0] == "needs_mfa":
+            mfa_state = result[1]
+            mfa_method = str(mfa_state.get("method") or "") if isinstance(mfa_state, dict) else ""
             return GarminConnectResult(
                 status="needs_mfa",
                 domain=clean_domain,
                 account_hint=account_hint,
+                mfa_method=mfa_method,
                 client=client,
-                mfa_state=result[1],
+                mfa_state=mfa_state,
             )
 
         display_name = self._extract_display_name(client)
-        self._persist_encrypted_token(
+        saved = self._persist_encrypted_token(
             client,
             fernet,
             self._encrypted_token_file(),
@@ -158,6 +171,8 @@ class GarminImportService:
             account_hint=account_hint,
             display_name=display_name,
         )
+        if not saved:
+            raise RuntimeError("Connexion Garmin réussie mais aucun jeton de session n'a pu être sauvegardé.")
         return GarminConnectResult(
             status="connected",
             domain=clean_domain,
@@ -182,7 +197,7 @@ class GarminImportService:
         fernet = self._require_fernet()
         client.resume_login(mfa_state, clean_code)
         display_name = self._extract_display_name(client)
-        self._persist_encrypted_token(
+        saved = self._persist_encrypted_token(
             client,
             fernet,
             self._encrypted_token_file(),
@@ -190,6 +205,8 @@ class GarminImportService:
             account_hint=account_hint,
             display_name=display_name,
         )
+        if not saved:
+            raise RuntimeError("Validation MFA réussie mais aucun jeton de session n'a pu être sauvegardé.")
         return GarminConnectResult(
             status="connected",
             domain=domain,
@@ -344,10 +361,10 @@ class GarminImportService:
             domain = str(stored.get("domain") or self.config.garmin_domain)
             account_hint = str(stored.get("account_hint") or "")
             display_name = str(stored.get("display_name") or "")
-            garth_payload = str(stored["garth"])
+            token_payload = str(stored.get("token_data") or stored.get("garth") or "")
             client = self.client_factory(is_cn=(domain == "garmin.cn"))
             try:
-                client.login(garth_payload)
+                client.login(token_payload)
                 self._persist_encrypted_token(
                     client,
                     fernet,
@@ -410,14 +427,15 @@ class GarminImportService:
 
         try:
             parsed = json.loads(decrypted)
-            if isinstance(parsed, dict) and parsed.get("v") == 2 and parsed.get("garth"):
+            if isinstance(parsed, dict) and parsed.get("v") == 2 and (parsed.get("token_data") or parsed.get("garth")):
                 return parsed
         except (TypeError, ValueError):
             pass
 
-        # Backward compatibility with legacy v1 raw garth.dumps() token file
+        # Backward compatibility with legacy v1 raw token file
         return {
             "v": 1,
+            "token_data": decrypted,
             "garth": decrypted,
             "domain": self.config.garmin_domain,
             "account_hint": "",
@@ -433,7 +451,23 @@ class GarminImportService:
         return ""
 
     @staticmethod
+    def _dump_client_tokens(client: Any) -> str:
+        """Extract serialized session tokens from garminconnect >=0.3 (.client) or legacy (.garth)."""
+        inner = getattr(client, "client", None)
+        if inner is not None and hasattr(inner, "dumps"):
+            payload = inner.dumps()
+            if isinstance(payload, str) and payload:
+                return payload
+        garth = getattr(client, "garth", None)
+        if garth is not None and hasattr(garth, "dumps"):
+            payload = garth.dumps()
+            if isinstance(payload, str) and payload:
+                return payload
+        return ""
+
+    @classmethod
     def _persist_encrypted_token(
+        cls,
         client: GarminClient,
         fernet: Any,
         token_file: Path,
@@ -441,15 +475,13 @@ class GarminImportService:
         domain: str = "garmin.com",
         account_hint: str = "",
         display_name: str = "",
-    ) -> None:
-        garth = getattr(client, "garth", None)
-        if garth is None or not hasattr(garth, "dumps"):
-            return
-        payload = garth.dumps()
-        if not isinstance(payload, str) or not payload:
-            return
+    ) -> bool:
+        payload = cls._dump_client_tokens(client)
+        if not payload:
+            return False
         envelope = {
             "v": 2,
+            "token_data": payload,
             "garth": payload,
             "domain": domain,
             "account_hint": account_hint,
@@ -461,6 +493,7 @@ class GarminImportService:
             token_file.chmod(0o600)
         except OSError:
             pass
+        return True
 
     def _timeseries_exists(self, activity_id: str) -> bool:
         if hasattr(self.storage, "read_activity_dataset"):

@@ -228,3 +228,69 @@ def test_ui_connect_mfa_sync_and_disconnect_without_env_credentials(
         assert not service.is_connected
     finally:
         store.close()
+
+
+def test_garminconnect_03_di_client_dumps_and_upfront_mfa(tmp_path: Path, config: Config) -> None:
+    """Shift-left contract: garminconnect >= 0.3.23 uses .client.dumps()/loads() (no .garth)
+    and supports both upfront MFA code and 2-step MFA with method hint."""
+    import json
+
+    from garminconnect import Garmin
+
+    # Verify real installed garminconnect exposes .client.dumps() and .client.loads()
+    real_client = Garmin()
+    assert hasattr(real_client, "client")
+    assert hasattr(real_client.client, "dumps")
+    assert hasattr(real_client.client, "loads")
+
+    di_json = json.dumps({"di_token": "jwt-access", "di_refresh_token": "jwt-refresh", "di_client_id": "cid"})
+
+    class _FakeDiInner:
+        def dumps(self) -> str:
+            return di_json
+
+    class _FakeGarmin03:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.client = _FakeDiInner()
+            self.login_args: list[str | None] = []
+            self.full_name = "Pierre 0.3"
+
+        def login(self, tokenstore: str | None = None) -> Any:
+            self.login_args.append(tokenstore)
+            if tokenstore is None and self.kwargs.get("prompt_mfa"):
+                assert self.kwargs["prompt_mfa"]() == "654321"
+            elif tokenstore is None and self.kwargs.get("return_on_mfa"):
+                return ("needs_mfa", {"method": "email", "flow": "mobile"})
+            return (None, None)
+
+        def get_activities(self, start: int = 0, limit: int = 20, activitytype: str | None = None):
+            return []
+
+    store = DuckDBStore(base_dir=tmp_path)
+    try:
+        c_mfa = _FakeGarmin03
+        created: list[_FakeGarmin03] = []
+
+        def _factory(**kwargs: Any) -> _FakeGarmin03:
+            inst = c_mfa(**kwargs)
+            created.append(inst)
+            return inst
+
+        svc = GarminImportService(storage=store, config=config, client_factory=_factory)
+
+        # 1. Without upfront code -> returns needs_mfa with method="email"
+        r1 = svc.connect("runner@example.com", "pw")
+        assert r1.status == "needs_mfa"
+        assert r1.mfa_method == "email"
+
+        # 2. With upfront code -> invokes prompt_mfa and persists encrypted DI JSON
+        r2 = svc.connect("runner@example.com", "pw", mfa_code="654321")
+        assert r2.status == "connected"
+        assert r2.display_name == "Pierre 0.3"
+
+        # 3. Sync reuses the exact DI JSON token string
+        assert svc.sync_last_n_days("athlete-1", 7) == []
+        assert created[-1].login_args == [di_json]
+    finally:
+        store.close()

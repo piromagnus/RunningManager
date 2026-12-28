@@ -19,21 +19,33 @@ _MFA_STATE_KEY = "_garmin_pending_mfa"
 
 
 def _render_garmin_login_ui(api_svc: GarminImportService) -> None:
-    """Render direct Garmin Connect login (with optional 2-step MFA), no .env credentials needed."""
+    """Render direct Garmin Connect login (with upfront or 2-step MFA code), no .env needed."""
     pending = st.session_state.get(_MFA_STATE_KEY)
     if pending:
-        st.info("Garmin demande une validation MFA. Saisissez le code reçu (email / SMS / app).")
+        method = str(pending.get("mfa_method") or "").strip().lower()
+        method_hint = {
+            "email": "par email",
+            "sms": "par SMS",
+            "totp": "dans votre application d'authentification",
+        }.get(method, "(email / SMS / application d'authentification)")
+        st.info(f"Garmin demande un code de vérification {method_hint}. Saisissez-le ci-dessous.")
         with st.form("mod_garmin_mfa_form", clear_on_submit=True):
-            code = st.text_input("Code MFA Garmin", type="password", key="mod_garmin_mfa_code")
+            code = st.text_input(
+                "Code de vérification / MFA Garmin",
+                placeholder="Ex: 123456",
+                key="mod_garmin_mfa_code",
+            )
             c_ok, c_cancel = st.columns(2)
-            submitted = c_ok.form_submit_button("Valider le code MFA", type="primary", use_container_width=True)
+            submitted = c_ok.form_submit_button(
+                "Valider le code", type="primary", use_container_width=True
+            )
             cancelled = c_cancel.form_submit_button("Annuler", use_container_width=True)
         if cancelled:
             st.session_state.pop(_MFA_STATE_KEY, None)
             st.rerun()
         if submitted:
             try:
-                with st.spinner("Validation MFA Garmin..."):
+                with st.spinner("Validation du code Garmin..."):
                     api_svc.complete_mfa(
                         pending["client"],
                         pending["mfa_state"],
@@ -55,17 +67,30 @@ def _render_garmin_login_ui(api_svc: GarminImportService) -> None:
     with st.form("mod_garmin_login_form", clear_on_submit=True):
         email = st.text_input("Email Garmin Connect", placeholder="vous@exemple.com")
         password = st.text_input("Mot de passe Garmin", type="password")
-        domain = st.selectbox("Domaine Garmin", ["garmin.com", "garmin.cn"], index=0)
-        submitted = st.form_submit_button("Se connecter à Garmin Connect", type="primary", use_container_width=True)
+        c_mfa, c_dom = st.columns([2, 1])
+        mfa_upfront = c_mfa.text_input(
+            "Code MFA / vérification (optionnel)",
+            placeholder="Laissez vide si reçu par email/SMS",
+        )
+        domain = c_dom.selectbox("Domaine Garmin", ["garmin.com", "garmin.cn"], index=0)
+        submitted = st.form_submit_button(
+            "Se connecter à Garmin Connect", type="primary", use_container_width=True
+        )
 
     if submitted:
         try:
             with st.spinner("Connexion à Garmin Connect..."):
-                res = api_svc.connect(email=email, password=password, domain=domain)
+                res = api_svc.connect(
+                    email=email,
+                    password=password,
+                    domain=domain,
+                    mfa_code=mfa_upfront or None,
+                )
             if res.status == "needs_mfa":
                 st.session_state[_MFA_STATE_KEY] = {
                     "client": res.client,
                     "mfa_state": res.mfa_state,
+                    "mfa_method": res.mfa_method,
                     "domain": res.domain,
                     "account_hint": res.account_hint,
                 }
