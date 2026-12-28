@@ -149,10 +149,7 @@ class AnalyticsService:
 
         Falls back to None if no activities exist. Dates are naive (local) dates.
         """
-        path = self.storage.base_dir / "activities_metrics.csv"
-        if not path.exists():
-            return None, None
-        df = pd.read_csv(path)
+        df = self.storage.read_csv("activities_metrics.csv")
         if df.empty:
             return None, None
         df = df[df.get("athleteId") == athlete_id]
@@ -164,10 +161,7 @@ class AnalyticsService:
         return dates.min().date(), dates.max().date()
 
     def planned_date_bounds(self, athlete_id: str) -> Tuple[Optional[dt.date], Optional[dt.date]]:
-        path = self.storage.base_dir / "planned_metrics.csv"
-        if not path.exists():
-            return None, None
-        df = pd.read_csv(path)
+        df = self.storage.read_csv("planned_metrics.csv")
         if df.empty:
             return None, None
         df = df[df.get("athleteId") == athlete_id]
@@ -206,11 +200,7 @@ class AnalyticsService:
         value_col = value_column_map.get(metric_label, "distanceKm")
 
         # Actuals
-        acts_path = self.storage.base_dir / "activities_metrics.csv"
-        if acts_path.exists():
-            acts_df = pd.read_csv(acts_path)
-        else:
-            acts_df = pd.DataFrame()
+        acts_df = self.storage.read_csv("activities_metrics.csv")
 
         activity_names_by_date = pd.DataFrame(columns=["date", "activity_names"])
 
@@ -230,10 +220,9 @@ class AnalyticsService:
             acts_df = acts_df[mask]
 
             # Attach activity names from activities.csv when available
-            activities_path = self.storage.base_dir / "activities.csv"
-            if not acts_df.empty and activities_path.exists():
-                activities_df = pd.read_csv(activities_path)
-                if {"activityId", "name"}.issubset(activities_df.columns):
+            if not acts_df.empty:
+                activities_df = self.storage.read_csv("activities.csv")
+                if not activities_df.empty and {"activityId", "name"}.issubset(activities_df.columns):
                     name_map = activities_df[["activityId", "name"]].copy()
                     name_map["activityId"] = name_map["activityId"].astype(str)
                     acts_df["activityId"] = acts_df.get("activityId", pd.Series(dtype=str)).astype(
@@ -264,11 +253,7 @@ class AnalyticsService:
             actual_daily = pd.DataFrame(columns=["date", "actual_value"])
 
         # Planned (rescheduled by links)
-        pm_path = self.storage.base_dir / "planned_metrics.csv"
-        if pm_path.exists():
-            pm_df = pd.read_csv(pm_path)
-        else:
-            pm_df = pd.DataFrame()
+        pm_df = self.storage.read_csv("planned_metrics.csv")
 
         if not pm_df.empty:
             pm_df = pm_df[pm_df.get("athleteId") == athlete_id]
@@ -390,11 +375,7 @@ class AnalyticsService:
         weeks_df["isoWeek"] = iso.week.astype(int)
 
         # Planned
-        pm_path = self.storage.base_dir / "planned_metrics.csv"
-        if pm_path.exists():
-            pm_df = pd.read_csv(pm_path)
-        else:
-            pm_df = pd.DataFrame()
+        pm_df = self.storage.read_csv("planned_metrics.csv")
         planned_col_map = {
             "Time": "timeSec",
             "Distance": "distanceKm",
@@ -421,11 +402,7 @@ class AnalyticsService:
             planned_weekly = pd.DataFrame(columns=["isoYear", "isoWeek", planned_col])
 
         # Actuals (with bike DistEq override)
-        acts_path = self.storage.base_dir / "activities_metrics.csv"
-        if acts_path.exists():
-            acts_df = pd.read_csv(acts_path)
-        else:
-            acts_df = pd.DataFrame()
+        acts_df = self.storage.read_csv("activities_metrics.csv")
         actual_col_map = {
             "Time": "timeSec",
             "Distance": "distanceKm",
@@ -585,10 +562,8 @@ class AnalyticsService:
         }
         value_col = value_column_map.get(metric_label, "distanceKm")
 
-        acts_path = self.storage.base_dir / "activities_metrics.csv"
-        if acts_path.exists():
-            acts_df = pd.read_csv(acts_path)
-        else:
+        acts_df = self.storage.read_csv("activities_metrics.csv")
+        if acts_df.empty:
             return pd.DataFrame()
 
         acts_df = acts_df[acts_df.get("athleteId") == athlete_id].copy()

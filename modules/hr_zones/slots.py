@@ -19,6 +19,11 @@ from modules.hr_zones.charts import (
     build_zone_borders_evolution_option,
 )
 from services.hr_zones_service import HrZonesService
+from services.timeseries_service import TimeseriesService
+
+
+def _make_hr_service(api: Any) -> HrZonesService:
+    return HrZonesService(storage=api.store, ts_service=TimeseriesService(api.store))
 
 
 def render_activity_hr_zones_tab(api: Any, ctx: Dict[str, Any]) -> None:
@@ -29,10 +34,9 @@ def render_activity_hr_zones_tab(api: Any, ctx: Dict[str, Any]) -> None:
     zones_df = api.store.read_activity_dataset("hr_zones", activity_id)
     if zones_df.empty:
         try:
-            svc = HrZonesService(api.store, api.config)
-            summary = svc.get_or_compute_zones(activity_id)
-            if isinstance(summary, pd.DataFrame):
-                zones_df = summary
+            res = _make_hr_service(api).get_or_compute_zones(activity_id)
+            if isinstance(res, tuple) and len(res) == 2 and isinstance(res[1], pd.DataFrame):
+                zones_df = res[1]
         except Exception:
             zones_df = pd.DataFrame()
     if zones_df.empty:
@@ -47,15 +51,24 @@ def render_dashboard_hr_zones_tab(api: Any, ctx: Dict[str, Any]) -> None:
     athlete_id = ctx.get("athlete_id")
     if not athlete_id:
         return
-    try:
-        svc = HrZonesService(api.store, api.config)
-        borders_df = svc.load_zone_borders(athlete_id) if hasattr(svc, "load_zone_borders") else pd.DataFrame()
-    except Exception:
-        borders_df = pd.DataFrame()
-    if borders_df.empty:
+    metrics_df = api.store.read_csv("activities_metrics.csv")
+    if metrics_df.empty or "athleteId" not in metrics_df.columns:
         st.info("Aucune frontière de zone HR enregistrée pour cet athlète.")
         return
-    render_echarts(build_zone_borders_evolution_option(borders_df), height=320, key="dash_hrz_borders")
+    sub = metrics_df[metrics_df["athleteId"].astype(str) == str(athlete_id)].copy()
+    border_cols = [
+        c
+        for c in ("hrZone_z1_upper", "hrZone_z2_upper", "hrZone_z3_upper", "hrZone_z4_upper")
+        if c in sub.columns
+    ]
+    if sub.empty or not border_cols:
+        st.info("Aucune frontière de zone HR enregistrée pour cet athlète.")
+        return
+    sub = sub.dropna(subset=border_cols, how="all")
+    if sub.empty:
+        st.info("Aucune frontière de zone HR calculée pour cet athlète.")
+        return
+    render_echarts(build_zone_borders_evolution_option(sub), height=320, key="dash_hrz_borders")
 
 
 def render_analytics_hr_zones_section(api: Any, ctx: Dict[str, Any]) -> None:
@@ -66,13 +79,10 @@ def render_analytics_hr_zones_section(api: Any, ctx: Dict[str, Any]) -> None:
     if not athlete_id or not start_d or not end_d:
         return
     try:
-        svc = HrZonesService(api.store, api.config)
-        weekly = (
-            svc.weekly_zone_time(athlete_id, start_d, end_d) if hasattr(svc, "weekly_zone_time") else pd.DataFrame()
-        )
+        weekly = _make_hr_service(api).build_weekly_zone_data(athlete_id, start_d, end_d, categories=None)
     except Exception:
         weekly = pd.DataFrame()
-    if weekly.empty:
+    if weekly is None or weekly.empty:
         st.caption("Aucune donnée de zones HR sur cette période.")
         return
     render_echarts(build_weekly_zones_stacked_option(weekly), height=300, key="ana_hrz_weekly")
@@ -83,7 +93,7 @@ def on_metrics_recomputed(api: Any, event: DomainEvent) -> None:
     if not isinstance(event, MetricsRecomputed) or not event.athlete_id:
         return
     try:
-        svc = HrZonesService(api.store, api.config)
+        svc = _make_hr_service(api)
         if event.activity_ids:
             for aid in event.activity_ids:
                 svc.get_or_compute_zones(aid)

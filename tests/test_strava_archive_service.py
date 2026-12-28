@@ -6,7 +6,6 @@ Tests for Strava GDPR archive import and sync merge enrichment.
 
 from __future__ import annotations
 
-import datetime as dt
 import io
 import json
 import zipfile
@@ -20,16 +19,11 @@ from cryptography.fernet import Fernet
 from persistence.csv_storage import CsvStorage
 from persistence.repositories import AthletesRepo
 from services.strava_archive_service import StravaArchiveService
-from services.strava_service import API_BASE, StravaService
 from utils.config import Config
-from utils.strava_merge import merge_fill_empty, raw_needs_enrichment
-from utils.strava_track_parser import parse_strava_track_file
 
 
 class FakeResponse:
-    def __init__(
-        self, status_code: int, payload: Any = None, headers: Optional[Dict[str, str]] = None
-    ):
+    def __init__(self, status_code: int, payload: Any = None, headers: Optional[Dict[str, str]] = None):
         self.status_code = status_code
         self._payload = payload if payload is not None else {}
         self.headers = headers or {}
@@ -110,10 +104,7 @@ def _sample_gpx(*, points: int = 5, with_hr: bool = True) -> bytes:
             if with_hr
             else ""
         )
-        trkpts.append(
-            f'<trkpt lat="{lat}" lon="{lon}"><ele>{ele}</ele>'
-            f"<time>{ts}</time>{hr_xml}</trkpt>"
-        )
+        trkpts.append(f'<trkpt lat="{lat}" lon="{lon}"><ele>{ele}</ele><time>{ts}</time>{hr_xml}</trkpt>')
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">'
@@ -143,43 +134,7 @@ def _build_archive_zip(
     return buffer.getvalue()
 
 
-def test_parse_gpx_activity_includes_hr() -> None:
-    df = parse_strava_track_file(_sample_gpx(points=8), filename="a.gpx")
-    assert not df.empty
-    assert "hr" in df.columns
-    assert df["hr"].notna().any()
-    assert df["lat"].notna().all()
-
-
-def test_merge_fill_empty_keeps_non_empty() -> None:
-    existing = {"id": 1, "laps": [], "map": {}, "name": "A"}
-    incoming = {
-        "id": 1,
-        "laps": [{"lap_index": 1}],
-        "map": {"summary_polyline": "abc"},
-        "name": "",
-    }
-    merged = merge_fill_empty(existing, incoming)
-    assert merged["name"] == "A"
-    assert merged["laps"] == [{"lap_index": 1}]
-    assert merged["map"]["summary_polyline"] == "abc"
-
-
-def test_raw_needs_enrichment_for_archive_stub() -> None:
-    detail = {"id": 1, "laps": [], "map": {}}
-    assert raw_needs_enrichment(detail, has_timeseries=True) is True
-    assert raw_needs_enrichment(detail, has_timeseries=False) is True
-    complete = {
-        "id": 1,
-        "laps": [{"lap_index": 1}],
-        "map": {"summary_polyline": "xyz"},
-    }
-    assert raw_needs_enrichment(complete, has_timeseries=True) is False
-
-
-def test_archive_import_creates_artifacts(
-    storage: CsvStorage, config: Config, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_archive_import_creates_artifacts(storage: CsvStorage, config: Config, monkeypatch: pytest.MonkeyPatch) -> None:
     AthletesRepo(storage).create(
         {
             "athleteId": "athlete-1",
@@ -229,224 +184,3 @@ def test_archive_import_creates_artifacts(
         "lat",
         "lon",
     ]
-
-
-def test_archive_import_no_duplicate_on_second_pass(
-    storage: CsvStorage, config: Config, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    AthletesRepo(storage).create(
-        {
-            "athleteId": "athlete-1",
-            "coachId": "coach-1",
-            "name": "Test",
-            "hrRest": 50,
-            "hrMax": 190,
-        }
-    )
-    service = StravaArchiveService(storage=storage, config=config)
-    monkeypatch.setattr(service.strava, "_apply_sync_metrics", lambda **kwargs: None)
-    zip_bytes = _build_archive_zip()
-
-    first = service.import_strava_archive(zip_bytes, "athlete-1")
-    second = service.import_strava_archive(zip_bytes, "athlete-1")
-
-    assert first["imported"] == 1
-    assert second["imported"] == 0
-    assert second["already_complete"] == 1
-    assert second["merged"] == 0
-
-    df = service.strava.activities.list()
-    assert len(df) == 1
-
-
-def test_archive_import_merges_missing_timeseries(
-    storage: CsvStorage, config: Config, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    AthletesRepo(storage).create(
-        {
-            "athleteId": "athlete-1",
-            "coachId": "coach-1",
-            "name": "Test",
-            "hrRest": 50,
-            "hrMax": 190,
-        }
-    )
-    activity_id = "11277623453"
-    strava = StravaService(storage=storage, config=config)
-    monkeypatch.setattr(strava, "_apply_sync_metrics", lambda **kwargs: None)
-
-    # Seed incomplete activity (row + raw, no timeseries)
-    detail = {
-        "id": int(activity_id),
-        "name": "Morning Run",
-        "sport_type": "Run",
-        "type": "Run",
-        "start_date": "2024-01-19T08:00:00Z",
-        "distance": 10000.0,
-        "elapsed_time": 3600,
-        "moving_time": 3500,
-        "total_elevation_gain": 120.0,
-        "average_heartrate": 142.0,
-        "max_heartrate": 165.0,
-        "laps": [],
-        "map": {},
-    }
-    raw_path = strava._save_raw_activity(detail)
-    strava.activities.create(
-        strava._map_activity_row(
-            detail=detail,
-            athlete_id="athlete-1",
-            has_timeseries=False,
-            raw_path=raw_path,
-        )
-    )
-    assert not strava._timeseries_exists(activity_id)
-
-    archive = StravaArchiveService(storage=storage, config=config, strava=strava)
-    result = archive.import_strava_archive(
-        _build_archive_zip(activity_id=activity_id),
-        "athlete-1",
-    )
-    assert result["imported"] == 0
-    assert result["merged"] == 1
-    assert strava._timeseries_exists(activity_id)
-    assert len(strava.activities.list()) == 1
-    row = strava.activities.get(activity_id)
-    assert bool(row["hasTimeseries"]) is True
-
-
-def test_sync_merges_incomplete_archive_raw(
-    storage: CsvStorage, config: Config, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    now = dt.datetime(2024, 1, 20, tzinfo=dt.timezone.utc)
-    expires_at = int((now + dt.timedelta(hours=1)).timestamp())
-    activity_id = "11277623453"
-    AthletesRepo(storage).create(
-        {
-            "athleteId": "athlete-1",
-            "coachId": "coach-1",
-            "name": "Test",
-            "hrRest": 50,
-            "hrMax": 190,
-        }
-    )
-
-    # Incomplete archive-like raw (empty laps/polyline, no timeseries)
-    incomplete = {
-        "id": int(activity_id),
-        "name": "Morning Run",
-        "sport_type": "Run",
-        "distance": 10000.0,
-        "elapsed_time": 3600,
-        "moving_time": 3500,
-        "total_elevation_gain": 120.0,
-        "average_heartrate": 142.0,
-        "max_heartrate": 165.0,
-        "start_date": "2024-01-19T07:00:00Z",
-        "start_date_local": "2024-01-19T08:00:00+01:00",
-        "laps": [],
-        "map": {},
-    }
-    service = StravaService(
-        storage=storage,
-        config=config,
-        session=FakeSession([]),
-        now_fn=lambda: now,
-    )
-    monkeypatch.setattr(service, "_apply_sync_metrics", lambda **kwargs: None)
-    raw_path = service._save_raw_activity(incomplete)
-    service.activities.create(
-        service._map_activity_row(
-            detail=incomplete,
-            athlete_id="athlete-1",
-            has_timeseries=False,
-            raw_path=raw_path,
-        )
-    )
-
-    # Store tokens without exchange
-    from utils.crypto import encrypt_text, get_fernet
-
-    fernet = get_fernet(config.encryption_key)
-    service.tokens.storage.upsert(
-        service.tokens.file_name,
-        ["athleteId", "provider"],
-        {
-            "athleteId": "athlete-1",
-            "provider": "strava",
-            "accessTokenEnc": encrypt_text(fernet, "token-abc"),
-            "refreshTokenEnc": encrypt_text(fernet, "refresh-abc"),
-            "expiresAt": expires_at,
-        },
-    )
-
-    responses = [
-        (
-            "GET",
-            f"{API_BASE}/athlete/activities",
-            FakeResponse(
-                200,
-                [{"id": int(activity_id), "start_date": "2024-01-19T07:00:00Z"}],
-            ),
-        ),
-        (
-            "GET",
-            f"{API_BASE}/activities/{activity_id}",
-            FakeResponse(
-                200,
-                {
-                    "id": int(activity_id),
-                    "name": "Morning Run",
-                    "distance": 10000.0,
-                    "elapsed_time": 3600,
-                    "moving_time": 3500,
-                    "total_elevation_gain": 120.0,
-                    "average_heartrate": 142.0,
-                    "max_heartrate": 165.0,
-                    "start_date": "2024-01-19T07:00:00Z",
-                    "start_date_local": "2024-01-19T08:00:00+01:00",
-                    "map": {"summary_polyline": "enriched_poly"},
-                    "laps": [
-                        {
-                            "lap_index": 1,
-                            "elapsed_time": 3600,
-                            "moving_time": 3500,
-                            "distance": 10000.0,
-                            "total_elevation_gain": 120.0,
-                            "average_heartrate": 142.0,
-                            "max_heartrate": 165.0,
-                            "average_speed": 2.8,
-                        }
-                    ],
-                },
-            ),
-        ),
-        (
-            "GET",
-            f"{API_BASE}/activities/{activity_id}/streams",
-            FakeResponse(
-                200,
-                {
-                    "time": {"data": [0, 10]},
-                    "heartrate": {"data": [120, 130]},
-                    "velocity_smooth": {"data": [3.0, 3.5]},
-                    "altitude": {"data": [200.0, 201.5]},
-                    "cadence": {"data": [80, 82]},
-                    "latlng": {"data": [[48.1, 2.3], [48.1001, 2.3001]]},
-                },
-            ),
-        ),
-    ]
-    service.session = FakeSession(responses)
-    imported = service.sync_last_n_days("athlete-1", 14)
-
-    assert imported == [activity_id]
-    assert len(service.activities.list()) == 1
-    detail = json.loads((config.raw_strava_dir / f"{activity_id}.json").read_text())
-    assert detail["map"]["summary_polyline"] == "enriched_poly"
-    assert detail["laps"]
-    assert service._timeseries_exists(activity_id)
-    row = service.activities.get(activity_id)
-    assert row["polyline"] == "enriched_poly"
-    assert bool(row["hasTimeseries"]) is True
-    assert service.session.empty

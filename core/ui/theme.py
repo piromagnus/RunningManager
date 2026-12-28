@@ -13,9 +13,9 @@ _THEME_CSS = """
   :root {
     --rm-accent: #F97316;
     --rm-accent-soft: rgba(249, 115, 22, 0.14);
-    --rm-surface: rgba(30, 41, 59, 0.55);
-    --rm-border: rgba(148, 163, 184, 0.18);
-    --rm-muted: #94A3B8;
+    --rm-surface: var(--secondary-background-color, rgba(148, 163, 184, 0.12));
+    --rm-border: rgba(100, 116, 139, 0.24);
+    --rm-muted: #64748B;
   }
   .block-container {
     padding-top: 1.4rem;
@@ -33,6 +33,7 @@ _THEME_CSS = """
     border: 1px solid var(--rm-border);
     border-radius: 10px;
     padding: 12px 14px;
+    color: var(--text-color, inherit);
   }
   .rm-kpi-label {
     font-size: 0.78rem;
@@ -40,11 +41,13 @@ _THEME_CSS = """
     text-transform: uppercase;
     letter-spacing: 0.04em;
     margin-bottom: 4px;
+    font-weight: 600;
   }
   .rm-kpi-value {
     font-size: 1.35rem;
     font-weight: 700;
     line-height: 1.2;
+    color: var(--text-color, inherit);
   }
   .rm-kpi-sub {
     font-size: 0.78rem;
@@ -57,9 +60,9 @@ _THEME_CSS = """
     border-radius: 999px;
     font-size: 0.74rem;
     font-weight: 600;
-    border: 1px solid var(--rm-border);
+    border: 1px solid rgba(249, 115, 22, 0.35);
     background: var(--rm-accent-soft);
-    color: var(--rm-accent);
+    color: #EA580C;
   }
   .rm-card {
     background: var(--rm-surface);
@@ -67,6 +70,7 @@ _THEME_CSS = """
     border-radius: 12px;
     padding: 14px 16px;
     margin-bottom: 10px;
+    color: var(--text-color, inherit);
   }
 </style>
 """

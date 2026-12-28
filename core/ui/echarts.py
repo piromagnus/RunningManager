@@ -63,7 +63,8 @@ def base_option(
     zoom: bool = False,
     legend: bool = True,
 ) -> Dict[str, Any]:
-    """Return a clean, cohesive dark-compatible Apache ECharts base option."""
+    """Return a clean, cohesive light/dark-compatible Apache ECharts base option."""
+    top_pad = 66 if (title and legend) else (56 if title else (42 if legend else 28))
     opt: Dict[str, Any] = {
         "color": PALETTE,
         "backgroundColor": "transparent",
@@ -76,10 +77,10 @@ def base_option(
             "axisPointer": {"type": "cross", "label": {"backgroundColor": "#334155"}},
         },
         "grid": {
-            "left": 56,
-            "right": 28,
-            "top": 46 if title else 34,
-            "bottom": 58 if zoom else 40,
+            "left": 60,
+            "right": 30,
+            "top": top_pad,
+            "bottom": 58 if zoom else 42,
             "containLabel": False,
         },
         "xAxis": {
@@ -87,16 +88,19 @@ def base_option(
             "name": x_name,
             "nameLocation": "middle",
             "nameGap": 26,
-            "axisLine": {"lineStyle": {"color": "#475569"}},
-            "axisLabel": {"color": "#94A3B8", "fontSize": 11},
+            "nameTextStyle": {"color": "#64748B", "fontSize": 11},
+            "axisLine": {"lineStyle": {"color": "#94A3B8"}},
+            "axisLabel": {"color": "#64748B", "fontSize": 11},
             "splitLine": {"show": False},
         },
         "yAxis": {
             "type": "value",
             "name": y_name,
+            "nameGap": 12,
+            "nameTextStyle": {"color": "#64748B", "fontSize": 11},
             "axisLine": {"show": False},
-            "axisLabel": {"color": "#94A3B8", "fontSize": 11},
-            "splitLine": {"lineStyle": {"color": "rgba(148, 163, 184, 0.14)"}},
+            "axisLabel": {"color": "#64748B", "fontSize": 11},
+            "splitLine": {"lineStyle": {"color": "rgba(148, 163, 184, 0.20)"}},
         },
         "series": [],
     }
@@ -104,14 +108,16 @@ def base_option(
         opt["title"] = {
             "text": title,
             "left": 8,
-            "top": 4,
-            "textStyle": {"color": "#F1F5F9", "fontSize": 14, "fontWeight": 600},
+            "top": 2,
+            "textStyle": {"color": "#475569", "fontSize": 14, "fontWeight": 600},
         }
     if legend:
         opt["legend"] = {
-            "top": 6,
+            "type": "scroll",
+            "top": 26 if title else 4,
             "right": 12,
-            "textStyle": {"color": "#CBD5E1", "fontSize": 11},
+            "left": 12,
+            "textStyle": {"color": "#64748B", "fontSize": 11},
         }
     if zoom:
         opt["dataZoom"] = [
@@ -120,9 +126,9 @@ def base_option(
                 "type": "slider",
                 "height": 18,
                 "bottom": 8,
-                "borderColor": "rgba(148,163,184,0.2)",
+                "borderColor": "rgba(148,163,184,0.28)",
                 "fillerColor": "rgba(249,115,22,0.22)",
-                "textStyle": {"color": "#94A3B8"},
+                "textStyle": {"color": "#64748B"},
             },
         ]
     return opt
@@ -271,14 +277,17 @@ def dual_axis_chart_option(
 ) -> Dict[str, Any]:
     """Build a dual-Y-axis ECharts option (e.g., load bars + ACWR/REDI/TSB line)."""
     opt = base_option(title=title, y_name=left_name, zoom=zoom, legend=True)
-    opt["grid"]["right"] = 56
+    opt["grid"]["top"] = 82 if title else 56
+    opt["grid"]["right"] = 60
     opt["yAxis"] = [
         opt["yAxis"],
         {
             "type": "value",
             "name": right_name,
+            "nameGap": 12,
+            "nameTextStyle": {"color": "#64748B", "fontSize": 11},
             "axisLine": {"show": False},
-            "axisLabel": {"color": "#94A3B8", "fontSize": 11},
+            "axisLabel": {"color": "#64748B", "fontSize": 11},
             "splitLine": {"show": False},
         },
     ]

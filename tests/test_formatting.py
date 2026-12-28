@@ -2,7 +2,7 @@
 SPDX-License-Identifier: GPL-3.0-or-later
 """
 
-from utils.formatting import set_locale, fmt_decimal, fmt_km, fmt_m, fmt_speed_kmh, to_str_storage
+from utils.formatting import fmt_decimal, fmt_km, fmt_m, fmt_speed_kmh, set_locale, to_str_storage
 
 
 def test_fr_formatting():

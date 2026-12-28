@@ -6,8 +6,10 @@ UI Slots contributed by the Planner module to Activities & Activity Detail.
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from typing import Any, Dict
 
+import pandas as pd
 import streamlit as st
 
 from persistence.repositories import PlannedSessionsRepo
@@ -21,9 +23,7 @@ def render_unlinked_sessions_slot(api: Any, ctx: Dict[str, Any]) -> None:
     if not athlete_id:
         return
     link_svc = LinkingService(api.store)
-    unlinked = (
-        link_svc.unlinked_planned_sessions(athlete_id) if hasattr(link_svc, "unlinked_planned_sessions") else None
-    )
+    unlinked = link_svc.available_planned_sessions(athlete_id)
     if unlinked is None or unlinked.empty:
         return
     st.dataframe(unlinked.head(20), use_container_width=True, hide_index=True)
@@ -52,7 +52,7 @@ def render_activity_link_action_slot(api: Any, ctx: Dict[str, Any]) -> None:
         chosen = st.selectbox("Séance", list(opts.keys()), key=f"lk_sess_{activity_id}")
         rpe = st.slider("RPE", 1, 10, 6, key=f"lk_rpe_{activity_id}")
         if st.button("Valider l'association", type="primary", key=f"lk_ok_{activity_id}"):
-            link_svc.link_activity(activity_id, opts[chosen], rpe=rpe)
+            link_svc.create_link(detail.athlete_id, activity_id, opts[chosen], rpe=rpe)
             st.success("Séance associée.")
             st.rerun()
 
@@ -66,10 +66,15 @@ def render_activity_intervals_tab_slot(api: Any, ctx: Dict[str, Any]) -> None:
         st.info("Associez une séance d'intervalles pour comparer Prévu vs Réalisé.")
         return
     try:
-        comp = IntervalComparisonService(api.store, api.config).compare(activity_id, str(sid))
+        planned_row = PlannedSessionsRepo(api.store).get(str(sid))
+        if not planned_row:
+            st.info("Séance planifiée associée introuvable.")
+            return
+        comp = IntervalComparisonService(api.store, api.config).compare(activity_id, planned_row)
         if not comp:
             st.info("Aucune comparaison d'intervalles disponible.")
             return
-        st.dataframe(comp, use_container_width=True, hide_index=True)
+        rows = [asdict(m) for m in comp]
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
     except Exception as exc:
         st.caption(f"Comparaison intervalles indisponible : {exc}")

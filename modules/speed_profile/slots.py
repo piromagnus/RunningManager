@@ -91,9 +91,8 @@ def on_metrics_recomputed(api: Any, event: DomainEvent) -> None:
     if not isinstance(event, MetricsRecomputed) or not event.activity_ids:
         return
     try:
-        svc = SpeedProfileService(api.store, api.config)
+        svc = SpeedProfileService(config=api.config)
         for aid in event.activity_ids:
-            if hasattr(svc, "compute_and_save_speed_profile"):
-                svc.compute_and_save_speed_profile(aid)
+            svc.compute_and_store_speed_profile(aid)
     except Exception:
         pass

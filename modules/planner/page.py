@@ -58,12 +58,15 @@ def render_planner_page(api: Any) -> None:
         st.switch_page(st.session_state["_page_map"]["session_creator"])
 
     # Week calendar view
-    render_week_view(
+    week_records, _df_in_week = render_week_view(
+        athlete_id=athlete_id,
+        week_start=dt.datetime.combine(week_anchor, dt.time.min),
+        week_end=dt.datetime.combine(week_end, dt.time.min),
         sessions_repo=sessions_repo,
         planner=planner_svc,
-        athlete_id=athlete_id,
-        week_start=week_anchor,
-        week_end=week_end,
+        session_templates=session_templates,
+        get_sessions_df_cached=lambda: sessions_repo.list(athleteId=athlete_id),
+        get_session_templates_cached=lambda: api.store.read_csv("session_templates.csv"),
     )
 
     st.divider()
@@ -153,13 +156,13 @@ def render_planner_page(api: Any) -> None:
             st.rerun()
 
         # Quick apply from saved session template
-        tpl_df = session_templates.list_templates(athlete_id)
-        if not tpl_df.empty:
+        tpl_rows = session_templates.list(athlete_id)
+        if tpl_rows:
             with st.expander("Appliquer un modèle de séance", expanded=False):
-                tpl_map = {str(r.get("title") or r["templateId"]): str(r["templateId"]) for _, r in tpl_df.iterrows()}
+                tpl_map = {str(r.get("title") or r.get("templateId")): str(r["templateId"]) for r in tpl_rows}
                 pick = st.selectbox("Modèle", list(tpl_map.keys()), key="pl_tpl_pick")
                 if st.button("Insérer à cette date"):
-                    session_templates.apply_template(tpl_map[pick], athlete_id, s_date)
+                    session_templates.apply_to_calendar(tpl_map[pick], athlete_id, s_date)
                     metrics_svc.recompute_planned_incremental(athlete_id, s_date)
                     st.success("Modèle appliqué.")
                     st.rerun()
@@ -169,15 +172,15 @@ def render_planner_page(api: Any) -> None:
         tpl_name = t1.text_input("Nom du modèle de semaine", key="wk_tpl_name")
         if t2.button("Sauvegarder cette semaine", use_container_width=True):
             if tpl_name.strip():
-                week_templates.save_week_template(athlete_id, week_anchor, tpl_name.strip())
+                week_templates.save_week_template(athlete_id, week_records, week_anchor, tpl_name.strip())
                 st.success(f"Modèle « {tpl_name.strip()} » sauvegardé.")
                 st.rerun()
-        wt_df = week_templates.list_templates()
-        if not wt_df.empty and "name" in wt_df.columns:
-            choices = {f"{r['name']} ({r['templateId']})": str(r["templateId"]) for _, r in wt_df.iterrows()}
+        wt_rows = week_templates.list(athlete_id)
+        if wt_rows:
+            choices = {f"{r.get('name') or r['templateId']} ({r['templateId']})": str(r["templateId"]) for r in wt_rows}
             chosen_wt = st.selectbox("Appliquer un modèle de semaine", list(choices.keys()))
             if st.button("Appliquer à cette semaine"):
-                week_templates.apply_week_template(choices[chosen_wt], athlete_id, week_anchor)
+                week_templates.apply_week_template(athlete_id, choices[chosen_wt], week_anchor, sessions_repo)
                 metrics_svc.recompute_planned_incremental(athlete_id, week_anchor)
                 st.success("Modèle de semaine appliqué.")
                 st.rerun()

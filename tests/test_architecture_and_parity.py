@@ -301,3 +301,95 @@ def test_app_boots_cleanly_for_module_toggle_modes(tmp_path: Path, monkeypatch: 
     at_min.run()
     assert not at_min.exception, f"App crashed with all modules disabled: {at_min.exception}"
     reset_core_api_cache()
+
+
+def test_module_service_and_chart_contracts_on_real_data(tmp_path: Path) -> None:
+    """Shift-left regression guard: verify every module's service & ECharts builder contract."""
+    import datetime as dt
+
+    from modules.analytics.charts import build_category_breakdown_option, build_planned_vs_actual_option
+    from modules.hr_zones.charts import (
+        build_activity_zones_option,
+        build_weekly_zones_stacked_option,
+        build_zone_borders_evolution_option,
+    )
+    from services.activity_detail_service import ActivityDetailService
+    from services.analytics_service import AnalyticsService
+    from services.hr_zones_service import HrZonesService
+    from services.pacer_service import PacerService
+    from services.timeseries_service import TimeseriesService
+    from utils.config import load_config
+
+    real_data = REPO_ROOT / "data"
+    if not (real_data / "activities.csv").exists():
+        pytest.skip("Real data/ directory not present")
+
+    store = DuckDBStore(base_dir=tmp_path / "contract_db")
+    try:
+        store.migrate_from_csv(real_data, include_parquet_datasets=False)
+        cfg = load_config()
+        ath_id = str(store.read_table("athlete").iloc[0]["athleteId"])
+        act_id = str(store.read_table("activities").iloc[0]["activityId"])
+
+        # ActivityDetailService.get_detail + summary contract
+        detail = ActivityDetailService(store, cfg).get_detail(ath_id, act_id)
+        assert detail.activity_id == act_id
+        assert detail.summary is not None
+
+        # AnalyticsService keyword-only range & category breakdown contract
+        ana = AnalyticsService(store)
+        min_d, max_d = ana.activity_date_bounds(ath_id)
+        assert min_d is not None and max_d is not None
+        start_d = max(min_d, max_d - dt.timedelta(days=60))
+        wk = ana.weekly_range(
+            athlete_id=ath_id,
+            metric_label="DistEq",
+            selected_types=None,
+            start_date=start_d,
+            end_date=max_d,
+        )
+        assert {"weekStart", "planned_value", "actual_value"}.issubset(wk.columns)
+        opt_pva = build_planned_vs_actual_option(
+            wk.assign(weekStart=wk["weekStart"].astype(str)),
+            x_col="weekStart",
+            planned_col="planned_value",
+            actual_col="actual_value",
+            title="DistEq",
+            y_name="km-eq",
+        )
+        assert opt_pva["series"]
+
+        cat = ana.activity_category_weekly_breakdown(
+            athlete_id=ath_id,
+            metric_label="DistEq",
+            selected_types=None,
+            start_date=start_d,
+            end_date=max_d,
+        )
+        opt_cat = build_category_breakdown_option(cat, metric_label="DistEq")
+        assert opt_cat["series"]
+
+        # HR Zones service + ECharts builders
+        hr_svc = HrZonesService(storage=store, ts_service=TimeseriesService(store))
+        metrics_df = store.read_csv("activities_metrics.csv")
+        opt_borders = build_zone_borders_evolution_option(metrics_df)
+        assert opt_borders["series"]
+        opt_z = build_activity_zones_option(pd.DataFrame([{"zone": 1, "time_seconds": 600.0}]))
+        assert opt_z["series"]
+        wk_hr = hr_svc.build_weekly_zone_data(ath_id, start_d, max_d, categories=None)
+        if not wk_hr.empty:
+            assert build_weekly_zones_stacked_option(wk_hr)["series"]
+
+        # PacerService required methods
+        pacer = PacerService(store, cfg)
+        for method in (
+            "segment_course",
+            "segment_activity_with_actual_pace",
+            "save_race",
+            "link_race_to_activity",
+            "unlink_race_from_activity",
+            "compare_race_segments_with_activity",
+        ):
+            assert hasattr(pacer, method), f"Missing PacerService.{method}"
+    finally:
+        store.close()

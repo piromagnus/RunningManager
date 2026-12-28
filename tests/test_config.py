@@ -2,9 +2,7 @@
 SPDX-License-Identifier: GPL-3.0-or-later
 """
 
-from pathlib import Path
 from utils.config import load_config
-import os
 
 
 def test_load_config_creates_dirs(tmp_path, monkeypatch):

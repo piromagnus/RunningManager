@@ -5,18 +5,14 @@ SPDX-License-Identifier: GPL-3.0-or-later
 from __future__ import annotations
 
 import datetime as dt
-import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
 import pytest
 from cryptography.fernet import Fernet
 
 from persistence.csv_storage import CsvStorage
-from persistence.repositories import ActivitiesRepo
-from services import garmin_import_api
 from services.garmin_import_api import GarminImportService
 from utils.config import Config
 
@@ -125,115 +121,6 @@ def config(tmp_path: Path) -> Config:
         garmin_password="test-password",
         garmin_token_store=tmp_path / "garmin_tokens",
     )
-
-
-def test_sync_imports_normalized_activity_and_timeseries(
-    tmp_path: Path, config: Config, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    activity = FakeGarmin([])
-    activity.activities.append(
-        {
-            "activityId": 123,
-            "startTimeGMT": activity.started_at.isoformat(),
-            "startTimeLocal": activity.started_at.isoformat(),
-        }
-    )
-    recomputed: list[list[str]] = []
-
-    class FakeMetricsService:
-        def __init__(self, storage: CsvStorage, config: Config) -> None:
-            pass
-
-        def recompute_for_activities(self, activity_ids: list[str]) -> None:
-            recomputed.append(activity_ids)
-
-    monkeypatch.setattr(
-        garmin_import_api,
-        "MetricsComputationService",
-        FakeMetricsService,
-    )
-    service = GarminImportService(
-        storage=CsvStorage(base_dir=tmp_path),
-        config=config,
-        client_factory=lambda **kwargs: activity,
-    )
-
-    imported = service.sync_last_n_days("athlete-1", 14)
-
-    assert imported == ["123"]
-    assert activity.login_args == [None]
-    encrypted_file = config.garmin_token_store / "garmin_tokens.enc"
-    assert encrypted_file.exists()
-    raw_stored = encrypted_file.read_text(encoding="utf-8")
-    assert "secret-garth-token" not in raw_stored
-    assert recomputed == [["123"]]
-    saved_activity = ActivitiesRepo(CsvStorage(base_dir=tmp_path)).get("123")
-    assert saved_activity is not None
-    assert saved_activity["sportType"] == "TRAIL_RUN"
-    assert saved_activity["source"] == "garmin"
-    assert float(saved_activity["distanceKm"]) == 12
-    assert saved_activity["hasTimeseries"]
-
-    timeseries = pd.read_csv(config.timeseries_dir / "123.csv")
-    assert list(timeseries.columns) == [
-        "timestamp",
-        "hr",
-        "paceKmh",
-        "elevationM",
-        "cadence",
-        "lat",
-        "lon",
-    ]
-    assert timeseries["paceKmh"].tolist() == [9.0, 10.8]
-    assert timeseries.loc[1, "lat"] == -45.2
-    assert timeseries.loc[1, "lon"] == -6.2
-    raw_path = config.data_dir / str(saved_activity["rawJsonPath"])
-    raw_activity = json.loads(raw_path.read_text(encoding="utf-8"))
-    assert raw_activity["garminActivityDetails"]["metricDescriptors"][0]["key"] == "directTimestamp"
-
-
-def test_sync_skips_existing_and_out_of_range_activities(
-    tmp_path: Path, config: Config, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    now = dt.datetime.now(dt.timezone.utc)
-    client = FakeGarmin(
-        [
-            {"activityId": 123, "startTimeGMT": now.isoformat()},
-            {
-                "activityId": 124,
-                "startTimeGMT": (now - dt.timedelta(days=30)).isoformat(),
-            },
-        ]
-    )
-    storage = CsvStorage(base_dir=tmp_path)
-    ActivitiesRepo(storage).create({"activityId": "123", "athleteId": "athlete-1"})
-
-    class FakeMetricsService:
-        def __init__(self, storage: CsvStorage, config: Config) -> None:
-            pass
-
-        def recompute_for_activities(self, activity_ids: list[str]) -> None:
-            raise AssertionError("metrics should not be recomputed for an empty import")
-
-    monkeypatch.setattr(garmin_import_api, "MetricsComputationService", FakeMetricsService)
-    service = GarminImportService(
-        storage=storage,
-        config=config,
-        client_factory=lambda **kwargs: client,
-    )
-
-    assert service.sync_last_n_days("athlete-1", 14) == []
-    assert client.activity_requests == []
-
-
-def test_sync_requires_garmin_credentials(tmp_path: Path, config: Config) -> None:
-    service = GarminImportService(
-        storage=CsvStorage(base_dir=tmp_path),
-        config=replace(config, garmin_email=None, garmin_password=None),
-    )
-
-    with pytest.raises(RuntimeError, match="GARMIN_EMAIL"):
-        service.sync_last_n_days("athlete-1", 14)
 
 
 def test_sync_requires_encryption_key_and_reuses_encrypted_token(

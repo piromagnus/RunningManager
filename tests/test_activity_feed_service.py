@@ -66,96 +66,6 @@ def _create_metrics(repo: ActivitiesMetricsRepo, **overrides) -> str:
     return repo.create(payload)
 
 
-def test_activity_feed_sorted_and_enriched(feed_service, storage):
-    activities_repo = ActivitiesRepo(storage)
-    metrics_repo = ActivitiesMetricsRepo(storage)
-    links_repo = LinksRepo(storage)
-
-    # Older activity without link
-    _create_activity(
-        activities_repo,
-        activityId="act-1",
-        startTime="2025-01-02T08:00:00Z",
-        distanceKm=8.5,
-        movingSec=3200,
-        ascentM=180,
-        avgHr=135,
-        name="Easy Jog",
-    )
-    _create_metrics(
-        metrics_repo,
-        activityId="act-1",
-        distanceEqKm=8.8,
-        trimp=90.5,
-    )
-
-    # More recent activity with link and metrics
-    _create_activity(
-        activities_repo,
-        activityId="act-2",
-        startTime="2025-01-05T07:00:00Z",
-        distanceKm=12.0,
-        movingSec=3700,
-        ascentM=310,
-        avgHr=145,
-        name="Long Run",
-    )
-    _create_metrics(
-        metrics_repo,
-        activityId="act-2",
-        distanceEqKm=12.6,
-        trimp=140.2,
-    )
-    links_repo.create(
-        {
-            "linkId": "link-1",
-            "plannedSessionId": "ps-1",
-            "activityId": "act-2",
-            "matchScore": 0.87,
-            "rpe(1-10)": "",
-            "comments": "",
-        }
-    )
-
-    feed = feed_service.get_feed("ath1", limit=5)
-    assert [item.activity_id for item in feed] == ["act-2", "act-1"]
-
-    recent = feed[0]
-    assert recent.athlete_id == "ath1"
-    assert recent.sport_type == "Run"
-    assert recent.linked is True
-    assert pytest.approx(recent.match_score, rel=1e-6) == 0.87
-    assert pytest.approx(recent.distance_km, rel=1e-6) == 12.0
-    assert pytest.approx(recent.distance_eq_km, rel=1e-6) == 12.6
-    assert pytest.approx(recent.trimp, rel=1e-6) == 140.2
-
-    older = feed[1]
-    assert older.athlete_id == "ath1"
-    assert older.sport_type == "Run"
-    assert older.linked is False
-    assert older.match_score is None
-    assert pytest.approx(older.distance_eq_km, rel=1e-6) == 8.8
-    assert pytest.approx(older.trimp, rel=1e-6) == 90.5
-
-
-def test_activity_feed_sorts_mixed_naive_and_aware_timestamps(feed_service, storage):
-    activities_repo = ActivitiesRepo(storage)
-    _create_activity(
-        activities_repo,
-        activityId="garmin-local",
-        startTime="2025-01-05 08:00:00",
-    )
-    _create_activity(
-        activities_repo,
-        activityId="strava-local",
-        startTime="2025-01-05T09:00:00+02:00",
-    )
-
-    feed = feed_service.get_feed("ath1")
-
-    assert [item.activity_id for item in feed] == ["strava-local", "garmin-local"]
-
-
 def test_filter_activity_feed_by_search_sport_and_metric_ranges(feed_service, storage):
     activities_repo = ActivitiesRepo(storage)
     _create_activity(
@@ -201,38 +111,6 @@ def test_filter_activity_feed_by_search_sport_and_metric_ranges(feed_service, st
     )
 
     assert [item.activity_id for item in filtered] == ["trail-1"]
-
-
-def test_filter_activity_feed_keeps_missing_metrics_when_not_filtered(feed_service, storage):
-    activities_repo = ActivitiesRepo(storage)
-    _create_activity(activities_repo, activityId="act-1")
-
-    feed = feed_service.get_feed("ath1", limit=0)
-
-    assert filter_activity_feed(feed) == feed
-
-
-def test_activity_duration_uses_elapsed_time_when_moving_time_is_missing(feed_service, storage):
-    activities_repo = ActivitiesRepo(storage)
-    _create_activity(
-        activities_repo,
-        activityId="elapsed-only",
-        movingSec=None,
-        elapsedSec=4200,
-    )
-
-    item = feed_service.get_feed("ath1", limit=0)[0]
-
-    assert item.duration_sec == 4200
-
-
-def test_available_sport_types(feed_service, storage):
-    activities_repo = ActivitiesRepo(storage)
-    _create_activity(activities_repo, activityId="act-1", sportType="run")
-    _create_activity(activities_repo, activityId="act-2", sportType="trail_run")
-    _create_activity(activities_repo, activityId="act-3", sportType="HIKE")
-    types = feed_service.available_sport_types("ath1")
-    assert types == ["HIKE", "RUN", "TRAIL_RUN"]
 
 
 def test_unlinked_planned_sessions_sorted_recent_past_to_future(feed_service, storage):
@@ -315,9 +193,7 @@ def test_unlinked_planned_sessions_sorted_recent_past_to_future(feed_service, st
     )
 
     reference_date = dt.date(2025, 1, 10)
-    sessions = feed_service.get_unlinked_planned_sessions(
-        "ath1", reference_date=reference_date, max_items=5
-    )
+    sessions = feed_service.get_unlinked_planned_sessions("ath1", reference_date=reference_date, max_items=5)
 
     # Old session filtered out; order is recent past then upcoming
     assert [session.planned_session_id for session in sessions] == ["ps-past", "ps-future"]

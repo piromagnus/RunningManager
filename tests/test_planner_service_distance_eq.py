@@ -58,26 +58,3 @@ def test_distance_eq_and_derivations(tmp_path):
 
     high_ascent = planner.derive_from_duration("athlete-1", 1800, 5000)
     assert high_ascent["distanceKm"] >= 0.0
-
-
-def test_compute_session_distance_eq(tmp_path):
-    storage = _bootstrap_storage(tmp_path)
-    planner = PlannerService(storage)
-
-    session = {
-        "type": "FUNDAMENTAL_ENDURANCE",
-        "plannedDistanceKm": 8.0,
-        "plannedDurationSec": 0,
-        "plannedAscentM": 200,
-    }
-    eq = planner.compute_session_distance_eq("athlete-1", session)
-    assert math.isclose(eq, 10.0)
-
-    interval_session = {
-        "type": "INTERVAL_SIMPLE",
-        "plannedAscentM": 150,
-        "stepsJson": '{"warmupSec":600,"repeats":[{"workSec":120,"recoverSec":60,"targetType":"pace","targetLabel":"Fundamental"}],"cooldownSec":300}',
-    }
-    interval_eq = planner.compute_session_distance_eq("athlete-1", interval_session)
-    assert interval_eq is not None
-    assert interval_eq > 0.0

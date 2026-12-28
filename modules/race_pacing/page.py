@@ -83,7 +83,7 @@ def render_race_pacing_page(api: Any) -> None:
                 )
             else:
                 metrics_df = pacer_svc.preprocess_timeseries_for_pacing(ts)
-                segs = pacer_svc.segment_route(metrics_df, aid_stations_km=[])
+                segs = pacer_svc.segment_course(metrics_df, aid_stations_km=[])
                 st.session_state["rp_race_id"] = None
                 st.session_state["rp_race_name"] = gpx_file.name.rsplit(".", 1)[0]
                 st.session_state["rp_metrics"] = metrics_df
@@ -108,7 +108,7 @@ def render_race_pacing_page(api: Any) -> None:
     if st.button("Appliquer les ravitaillements") and isinstance(metrics_df, pd.DataFrame):
         aids = [float(x.strip()) for x in aid_raw.split(",") if x.strip()]
         st.session_state["rp_aid_km"] = aids
-        st.session_state["rp_segments"] = pacer_svc.segment_route(metrics_df, aid_stations_km=aids)
+        st.session_state["rp_segments"] = pacer_svc.segment_course(metrics_df, aid_stations_km=aids)
         st.rerun()
 
     edited_segs = st.data_editor(segments_df, use_container_width=True, key="rp_seg_editor")
@@ -131,7 +131,7 @@ def render_race_pacing_page(api: Any) -> None:
     if st.button("💾 Enregistrer la course", type="primary"):
         aid_km = st.session_state.get("rp_aid_km", [])
         saved_id = pacer_svc.save_race(
-            name=race_name.strip() or "Course",
+            race_name=race_name.strip() or "Course",
             aid_stations_km=aid_km,
             segments_df=edited_segs,
             race_id=st.session_state.get("rp_race_id"),

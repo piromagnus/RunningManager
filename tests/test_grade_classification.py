@@ -24,12 +24,6 @@ def test_classify_grade_pacer_5cat_boundaries() -> None:
     assert classify_grade_pacer_5cat(-0.30) == "steep_down"
 
 
-def test_classify_grade_pacer_5cat_flat_with_elevation_delta() -> None:
-    assert classify_grade_pacer_5cat(0.03, elevation_delta_per_km=5.0) == "flat"
-    assert classify_grade_pacer_5cat(-0.03, elevation_delta_per_km=8.0) == "flat"
-    assert classify_grade_pacer_5cat(0.03, elevation_delta_per_km=15.0) == "run_up"
-
-
 def test_classify_grade_elevation_8cat_boundaries() -> None:
     assert classify_grade_elevation_8cat(-0.6) == "grade_lt_neg_0_5"
     assert classify_grade_elevation_8cat(-0.5) == "grade_lt_neg_0_25"

@@ -1,39 +1,44 @@
 # Tests
 
-Pytest test suite with fixtures and fakes.
+Pruned, high-signal pytest suite (weighted set cover over mutation kill matrix + architecture/parity/latency/AppTest contract tests).
 
 ## Files
 
 | File | Purpose |
 |------|---------|
 | `conftest.py` | Shared fixtures, portalocker/Babel fakes |
-| `test_planner_service.py` | PlannerService tests |
-| `test_planner_service_distance_eq.py` | DistanceEq calculation tests |
-| `test_metrics_service.py` | Metrics pipeline tests |
-| `test_metrics_sport_type.py` | Sport type categorization tests |
-| `test_analytics_service.py` | Analytics service tests |
-| `test_performance_analytics.py` | Reusable performance analytics helpers tests |
-| `test_csv_storage.py` | CsvStorage tests |
-| `test_repositories.py` | Repository CRUD tests |
-| `test_interval_utils.py` | Interval normalization tests |
-| `test_intervals_thresholds.py` | Threshold-based interval tests |
-| `test_strava_service.py` | Strava OAuth/sync tests |
-| `test_strava_archive_service.py` | Strava GDPR archive import tests |
-| `test_garmin_import_api.py` | Garmin Connect API sync & encrypted token tests |
-| `test_garmin_archive_service.py` | Garmin GDPR / track ZIP archive import tests |
-| `test_gpx_export.py` | Activity GPX export tests |
-| `test_linking_service.py` | Activity linking tests |
-| `test_activity_feed_service.py` | Feed building tests |
-| `test_activity_detail_service.py` | Detail loading tests |
-| `test_lap_metrics_service.py` | Lap metrics tests |
-| `test_templates_service.py` | Template CRUD tests |
-| `test_session_templates_service.py` | Session template tests |
-| `test_planner_presenter.py` | Presenter layer tests |
-| `test_pacer_service.py` | Race pacing tests |
-| `test_formatting.py` | Formatting helper tests |
-| `test_config.py` | Config loading tests |
-| `test_time_ids.py` | Time/ID utility tests |
-| `test_gpx_parser.py` | GPX parsing tests |
+| `test_architecture_and_parity.py` | Core/module isolation, ECharts+LTTB, DuckDB+Parquet migration/parity/latency, AppTest boot, live slot/chart contract |
+| `test_analytics_service.py` | Analytics weekly/daily & category breakdown invariants |
+| `test_performance_analytics.py` | Reusable physiological analytics helpers |
+| `test_csv_storage.py` | CsvStorage & dtype-safe upsert |
+| `test_repositories.py` | Repository CRUD invariants |
+| `test_config.py` | Environment config & redaction |
+| `test_metrics_service.py` | Metrics computation & recomputation pipeline |
+| `test_metrics_sport_type.py` | Sport type categorization |
+| `test_planner_service.py` | PlannerService duration/distance estimation |
+| `test_planner_service_distance_eq.py` | DistanceEq calculation |
+| `test_planner_presenter.py` | Planner presenter view-model |
+| `test_interval_utils.py` | Interval normalization |
+| `test_intervals_thresholds.py` | Threshold-based interval helpers |
+| `test_interval_comparison_service.py` | Planned vs actual interval comparison |
+| `test_lap_metrics_service.py` | Lap metrics extraction |
+| `test_linking_service.py` | Activity ↔ planned session linking |
+| `test_session_templates_service.py` | Session template CRUD & apply |
+| `test_templates_service.py` | Week template save/apply |
+| `test_activity_feed_service.py` | Activity feed filtering & sorting |
+| `test_activity_detail_service.py` | Activity detail loading & map fallback |
+| `test_pacer_service.py` | Race pacing segmentation & actual-pace replan |
+| `test_gpx_parser.py` | GPX trkpt/rtept parsing |
+| `test_gpx_export.py` | GPX 1.1 export |
+| `test_hr_zones_service.py` | GMM HR zones & border evolution |
+| `test_hr_cluster.py` | HR/speed cluster analysis |
+| `test_speed_profile_service.py` | Minetti speed profile computation |
+| `test_strava_service.py` | Strava OAuth Fernet token encryption & sync |
+| `test_strava_archive_service.py` | Strava GDPR ZIP merge-safe import |
+| `test_garmin_import_api.py` | Garmin Connect API sync & Fernet token store |
+| `test_garmin_archive_service.py` | Garmin GDPR / FIT ZIP merge-safe import |
+| `test_series_filters.py` | Timeseries outlier filtering |
+| `test_time_ids.py` | Timezone & ID helpers |
 
 ## conftest.py
 

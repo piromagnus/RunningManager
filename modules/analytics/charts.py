@@ -52,9 +52,9 @@ def build_category_breakdown_option(
     if weekly_cat_df.empty or "category" not in weekly_cat_df.columns:
         return base_option(title=f"Répartition par sport — {metric_label}")
 
-    x_col = "weekStartDate" if "weekStartDate" in weekly_cat_df.columns else "period"
+    x_col = next((c for c in ("weekLabel", "weekStartDate", "period") if c in weekly_cat_df.columns), None)
     val_col = "value" if "value" in weekly_cat_df.columns else "metricValue"
-    if x_col not in weekly_cat_df.columns or val_col not in weekly_cat_df.columns:
+    if not x_col or val_col not in weekly_cat_df.columns:
         return base_option(title=f"Répartition par sport — {metric_label}")
 
     piv = (

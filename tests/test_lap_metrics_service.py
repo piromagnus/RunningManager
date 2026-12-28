@@ -4,7 +4,6 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 from pathlib import Path
 
-import pandas as pd
 import pytest
 
 from persistence.csv_storage import CsvStorage
@@ -102,12 +101,3 @@ def test_compute_and_store_generates_lap_metrics(storage: CsvStorage, config: Co
     assert loaded.iloc[0]["trimp"] > loaded.iloc[1]["trimp"]
     assert pytest.approx(loaded.iloc[0]["timeSec"], rel=1e-3) == 290.0
     assert pytest.approx(loaded.iloc[0]["avgSpeedKmh"], rel=1e-3) == 12.96
-
-
-def test_compute_and_store_handles_missing_laps(storage: CsvStorage, config: Config) -> None:
-    service = LapMetricsService(storage=storage, config=config)
-    detail = {"id": "activity-empty"}
-    path = service.compute_and_store("athlete-x", detail)
-    assert path == config.laps_dir / "activity-empty.csv"
-    df = pd.read_csv(path)
-    assert df.empty

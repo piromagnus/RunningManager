@@ -68,16 +68,32 @@ def render_slot_tabs(
     slot_name: str,
     context: Dict[str, Any],
 ) -> None:
-    """Render host tabs followed by tabs contributed by active modules."""
+    """Render lazy host + module slot tabs (only the active tab executes & mounts charts)."""
     contributions: list[SlotContribution] = api.registry.slots_for(slot_name)
-    labels = [title for title, _ in base_tabs] + [c.title for c in contributions]
-    tabs = st.tabs(labels)
-    for tab, (_, fn) in zip(tabs[: len(base_tabs)], base_tabs):
-        with tab:
-            fn()
-    for tab, contrib in zip(tabs[len(base_tabs) :], contributions):
-        with tab:
-            contrib.render(api, context)
+    entries: list[Tuple[str, Any]] = [(title, fn) for title, fn in base_tabs] + [
+        (c.title, (lambda _c=c: _c.render(api, context))) for c in contributions
+    ]
+    if not entries:
+        return
+    if len(entries) == 1:
+        entries[0][1]()
+        return
+
+    labels = [title for title, _ in entries]
+    tab_key = f"_lazy_tab_{slot_name.replace('.', '_')}"
+    selected = st.segmented_control(
+        "Section",
+        options=labels,
+        default=labels[0],
+        selection_mode="single",
+        key=tab_key,
+        label_visibility="collapsed",
+    )
+    active_label = selected if selected in labels else labels[0]
+    for title, render_fn in entries:
+        if title == active_label:
+            render_fn()
+            break
 
 
 def render_slot_sections(

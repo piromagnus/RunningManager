@@ -79,7 +79,7 @@ def render_session_creator_page(api: Any) -> None:
             if not title.strip():
                 st.error("Le titre est requis.")
             else:
-                svc.create_template(
+                svc.create(
                     athlete_id=athlete_id,
                     title=title.strip(),
                     base_type=base_type,
@@ -93,8 +93,8 @@ def render_session_creator_page(api: Any) -> None:
                 st.success(f"Modèle « {title.strip()} » enregistré.")
                 st.rerun()
 
-    existing = svc.list_templates(athlete_id)
-    if existing.empty:
+    existing = svc.list(athlete_id)
+    if not existing:
         st.info("Aucun modèle de séance pour cet athlète.")
     else:
         st.subheader("Modèles existants")

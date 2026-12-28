@@ -57,7 +57,7 @@ def render_pacing_comparison_tab_slot(api: Any, ctx: Dict[str, Any]) -> None:
         opts = {f"{r['name']} ({r['raceId']})": str(r["raceId"]) for _, r in races.iterrows()}
         chosen = st.selectbox("Associer un plan de course", list(opts.keys()), key=f"rp_lk_{activity_id}")
         if st.button("🔗 Lier ce pacing", key=f"rp_lk_btn_{activity_id}"):
-            pacer_svc.link_activity_to_race(activity_id, opts[chosen])
+            pacer_svc.link_race_to_activity(activity_id, opts[chosen])
             st.success("Plan de course lié.")
             st.rerun()
         return
@@ -65,11 +65,16 @@ def render_pacing_comparison_tab_slot(api: Any, ctx: Dict[str, Any]) -> None:
     c1, c2 = st.columns([4, 1])
     c1.caption(f"Plan de course lié : `{linked_race_id}`")
     if c2.button("Délier", key=f"rp_unlk_{activity_id}"):
-        pacer_svc.unlink_activity_from_race(activity_id)
+        pacer_svc.unlink_race_from_activity(activity_id)
         st.rerun()
 
+    ts_df = ctx.get("timeseries_df")
+    if not isinstance(ts_df, pd.DataFrame) or ts_df.empty:
+        st.info("Trace détaillée requise pour comparer le pacing.")
+        return
+
     try:
-        comp = pacer_svc.compare_activity_to_race(activity_id, linked_race_id)
+        comp = pacer_svc.compare_race_segments_with_activity(linked_race_id, activity_id, ts_df)
         if isinstance(comp, pd.DataFrame) and not comp.empty:
             render_echarts(build_pacer_deltas_option(comp), height=280, key=f"rp_del_{activity_id}")
             st.dataframe(comp, use_container_width=True, hide_index=True)

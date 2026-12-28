@@ -50,9 +50,9 @@ def _render_gps_map(ts_df: pd.DataFrame) -> None:
 
 def render_activity_detail_page(api: Any) -> None:
     """Render single activity detail view with dynamic module slots."""
+    acts = api.store.read_csv("activities.csv")
     activity_id = st.session_state.get("selected_activity_id") or st.session_state.get("activity_detail_id")
     if not activity_id:
-        acts = api.store.read_csv("activities.csv")
         if acts.empty:
             st.info("Aucune activité disponible.")
             return
@@ -64,23 +64,34 @@ def render_activity_detail_page(api: Any) -> None:
         activity_id = options[chosen]
     activity_id = str(activity_id)
 
+    athlete_id = None
+    sport_type = ""
+    if not acts.empty and "activityId" in acts.columns:
+        match = acts[acts["activityId"].astype(str) == activity_id]
+        if not match.empty:
+            athlete_id = str(match.iloc[0].get("athleteId") or "") or None
+            sport_type = str(match.iloc[0].get("sportType") or "")
+
     detail_svc = ActivityDetailService(api.store, api.config)
-    detail = detail_svc.load_activity(activity_id)
-    if detail is None:
+    try:
+        detail = detail_svc.get_detail(athlete_id, activity_id)
+    except Exception:
         st.error(f"Activité `{activity_id}` introuvable.")
         return
 
     ts_df = api.store.read_activity_dataset("timeseries", activity_id)
     st.title(detail.title or f"Activité {activity_id}")
-    st.caption(f"{detail.sport_type or ''} · ID `{activity_id}`")
+    date_label = detail.start_time.strftime("%d/%m/%Y %H:%M") if detail.start_time is not None else ""
+    st.caption(" · ".join(p for p in [sport_type, date_label, f"ID `{activity_id}`"] if p))
 
+    s = detail.summary
     render_kpi_row(
         [
-            ("Distance", fmt_km(detail.distance_km or 0.0), None),
-            ("Dénivelé +", fmt_m(detail.ascent_m or 0.0), None),
-            ("Durée", format_duration(int(detail.moving_sec or detail.elapsed_sec or 0)), None),
-            ("FC moyenne", f"{fmt_decimal(detail.avg_hr, 0)} bpm" if detail.avg_hr else "—", None),
-            ("TRIMP", fmt_decimal(detail.trimp, 1) if detail.trimp is not None else "—", None),
+            ("Distance", fmt_km(s.distance_km or 0.0), None),
+            ("Dénivelé +", fmt_m(s.ascent_m or 0.0), None),
+            ("Durée", format_duration(int(s.moving_sec or s.elapsed_sec or 0)), None),
+            ("FC moyenne", f"{fmt_decimal(s.avg_hr, 0)} bpm" if s.avg_hr else "—", None),
+            ("TRIMP", fmt_decimal(s.trimp, 1) if s.trimp is not None else "—", None),
         ]
     )
 

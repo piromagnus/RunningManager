@@ -48,41 +48,47 @@ def render_analytics_page(api: Any) -> None:
             return
 
         include_planned = api.registry.is_enabled("planner")
-        if granularity == "Semaine":
-            data_df = svc.weekly_range(athlete_id, start_d, end_d)
-            x_col = "weekStartDate"
-            p_dist, a_dist = "plannedDistanceKm", "actualDistanceKm"
-            p_deq, a_deq = "plannedDistanceEqKm", "actualDistanceEqKm"
-            p_trimp, a_trimp = "plannedTrimp", "actualTrimp"
-        else:
-            data_df = svc.daily_range(athlete_id, start_d, end_d)
-            x_col = "date"
-            p_dist, a_dist = "plannedDistanceKm", "actualDistanceKm"
-            p_deq, a_deq = "plannedDistanceEqKm", "actualDistanceEqKm"
-            p_trimp, a_trimp = "plannedTrimp", "actualTrimp"
+        loader = svc.weekly_range if granularity == "Semaine" else svc.daily_range
+        x_col = "weekStart" if granularity == "Semaine" else "date"
 
-        if data_df.empty:
+        def _load_metric(label: str) -> pd.DataFrame:
+            df = loader(
+                athlete_id=athlete_id,
+                metric_label=label,
+                selected_types=None,
+                start_date=start_d,
+                end_date=end_d,
+            )
+            if not df.empty and x_col in df.columns:
+                df = df.copy()
+                df[x_col] = pd.to_datetime(df[x_col], errors="coerce").dt.strftime("%Y-%m-%d")
+            return df
+
+        dist_df = _load_metric("Distance")
+        deq_df = _load_metric("DistEq")
+        trimp_df = _load_metric("Trimp")
+
+        if dist_df.empty and deq_df.empty and trimp_df.empty:
             st.info("Aucune donnée sur cette période.")
             return
-
-        data_df = data_df.copy()
-        data_df[x_col] = data_df[x_col].astype(str)
 
         render_kpi_row(
             [
                 (
                     "Distance réalisée",
-                    fmt_km(float(pd.to_numeric(data_df.get(a_dist, 0), errors="coerce").fillna(0).sum())),
+                    fmt_km(float(pd.to_numeric(dist_df.get("actual_value", 0), errors="coerce").fillna(0).sum())),
                     None,
                 ),
                 (
                     "DistEq réalisée",
-                    fmt_km(float(pd.to_numeric(data_df.get(a_deq, 0), errors="coerce").fillna(0).sum())),
+                    fmt_km(float(pd.to_numeric(deq_df.get("actual_value", 0), errors="coerce").fillna(0).sum())),
                     None,
                 ),
                 (
                     "TRIMP réalisé",
-                    fmt_decimal(float(pd.to_numeric(data_df.get(a_trimp, 0), errors="coerce").fillna(0).sum()), 1),
+                    fmt_decimal(
+                        float(pd.to_numeric(trimp_df.get("actual_value", 0), errors="coerce").fillna(0).sum()), 1
+                    ),
                     None,
                 ),
             ]
@@ -90,10 +96,10 @@ def render_analytics_page(api: Any) -> None:
 
         render_echarts(
             build_planned_vs_actual_option(
-                data_df,
+                dist_df,
                 x_col=x_col,
-                planned_col=p_dist,
-                actual_col=a_dist,
+                planned_col="planned_value",
+                actual_col="actual_value",
                 title="Distance (km)",
                 y_name="km",
                 include_planned=include_planned,
@@ -103,10 +109,10 @@ def render_analytics_page(api: Any) -> None:
         )
         render_echarts(
             build_planned_vs_actual_option(
-                data_df,
+                deq_df,
                 x_col=x_col,
-                planned_col=p_deq,
-                actual_col=a_deq,
+                planned_col="planned_value",
+                actual_col="actual_value",
                 title="Distance équivalente (DistEq)",
                 y_name="km-eq",
                 include_planned=include_planned,
@@ -116,10 +122,10 @@ def render_analytics_page(api: Any) -> None:
         )
         render_echarts(
             build_planned_vs_actual_option(
-                data_df,
+                trimp_df,
                 x_col=x_col,
-                planned_col=p_trimp,
-                actual_col=a_trimp,
+                planned_col="planned_value",
+                actual_col="actual_value",
                 title="Charge TRIMP",
                 y_name="TRIMP",
                 include_planned=include_planned,
@@ -130,12 +136,23 @@ def render_analytics_page(api: Any) -> None:
 
         cat_metric = st.selectbox(
             "Métrique de répartition par sport",
-            options=[("distanceEqKm", "DistEq (km)"), ("distanceKm", "Distance (km)"), ("trimp", "TRIMP")],
+            options=[
+                ("DistEq", "DistEq (km)"),
+                ("Distance", "Distance (km)"),
+                ("Trimp", "TRIMP"),
+                ("Time", "Temps (h)"),
+            ],
             format_func=lambda x: x[1],
             key="ana_cat_metric",
         )
         try:
-            cat_weekly = svc.activity_category_weekly_breakdown(athlete_id, start_d, end_d, metric=cat_metric[0])
+            cat_weekly = svc.activity_category_weekly_breakdown(
+                athlete_id=athlete_id,
+                metric_label=cat_metric[0],
+                selected_types=None,
+                start_date=start_d,
+                end_date=end_d,
+            )
             render_echarts(
                 build_category_breakdown_option(cat_weekly, metric_label=cat_metric[1]),
                 height=300,
