@@ -15,6 +15,6 @@ Indispensable foundation of RunningManager. **Invariant**: `core/` MUST NEVER im
 | `core/modules/contract.py` | `ModuleManifest`, `PageSpec`, `SlotContribution`, `EventSubscription` |
 | `core/modules/registry.py` | `ModuleRegistry` (toggles, dependencies, pages, UI slots, EventBus hooks) |
 | `core/ingestion/` | Shared FIT/GPX/TCX/GZ track parser + merge-safe helpers |
-| `core/metrics/` | `MetricsEngine` façade, `fast_rebuild.py` (single-pass multi-core Parquet/GMM cache rebuild), `physiological.py` (30 reusable analytics helpers) |
+| `core/metrics/` | `MetricsEngine` façade, `fast_rebuild.py` (portable `forkserver`/`spawn` single-pass Parquet/GMM cache rebuild with adaptive RAM/CPU budget), `physiological.py` (30 reusable analytics helpers) |
 | `core/ui/` | Apache ECharts builders, LTTB downsampling, CSS design system, KPI cards, Slot renderers |
 | `core/pages/` | Always-on core pages: `home.py`, `athlete.py`, `settings.py` (with Modules toggle UI) |

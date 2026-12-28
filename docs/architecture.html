@@ -1,0 +1,1816 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RunningManager — Architecture Modulaire (Core + 9 Modules)</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --bg-elev: #121932;
+      --bg-card: #161f3d;
+      --bg-soft: #1d284d;
+      --border: rgba(148, 163, 184, 0.2);
+      --border-strong: rgba(148, 163, 184, 0.42);
+      --text: #eef2ff;
+      --text-muted: #9aa7c7;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --core: #818cf8;
+      --core-soft: rgba(129, 140, 248, 0.16);
+      --view: #38bdf8;
+      --view-soft: rgba(56, 189, 248, 0.15);
+      --coaching: #34d399;
+      --coaching-soft: rgba(52, 211, 153, 0.15);
+      --analysis: #f472b6;
+      --analysis-soft: rgba(244, 114, 182, 0.15);
+      --integration: #fb923c;
+      --integration-soft: rgba(251, 146, 60, 0.15);
+      --slot: #fbbf24;
+      --slot-soft: rgba(251, 191, 36, 0.15);
+      --event: #c084fc;
+      --event-soft: rgba(192, 132, 252, 0.15);
+      --ok: #22c55e;
+      --danger: #f87171;
+      --shadow: 0 12px 32px rgba(2, 6, 23, 0.45);
+      --radius: 14px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    html[data-theme="light"] {
+      --bg: #f4f7fb;
+      --bg-elev: #ffffff;
+      --bg-card: #ffffff;
+      --bg-soft: #eef2f8;
+      --border: rgba(15, 23, 42, 0.12);
+      --border-strong: rgba(15, 23, 42, 0.28);
+      --text: #0f172a;
+      --text-muted: #475569;
+      --accent: #0284c7;
+      --accent-soft: rgba(2, 132, 199, 0.11);
+      --core: #4f46e5;
+      --core-soft: rgba(79, 70, 229, 0.1);
+      --view: #0284c7;
+      --view-soft: rgba(2, 132, 199, 0.1);
+      --coaching: #059669;
+      --coaching-soft: rgba(5, 150, 105, 0.1);
+      --analysis: #db2777;
+      --analysis-soft: rgba(219, 39, 119, 0.1);
+      --integration: #ea580c;
+      --integration-soft: rgba(234, 88, 12, 0.1);
+      --slot: #b45309;
+      --slot-soft: rgba(217, 119, 6, 0.12);
+      --event: #7e22ce;
+      --event-soft: rgba(126, 34, 206, 0.1);
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      max-width: 1420px;
+      margin: 0 auto;
+      padding: 24px 24px 64px;
+    }
+
+    /* Header */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 22px 26px;
+      background: linear-gradient(135deg, var(--bg-card), var(--bg-elev));
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      box-shadow: var(--shadow);
+      margin-bottom: 22px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.65rem;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand p {
+      margin: 6px 0 0;
+      color: var(--text-muted);
+      font-size: 0.94rem;
+    }
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      background: var(--bg-soft);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 13px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .btn:hover {
+      border-color: var(--accent);
+      transform: translateY(-1px);
+    }
+    .btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+    .kpi-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+    }
+    .kpi-label {
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    .kpi-val {
+      font-size: 1.48rem;
+      font-weight: 800;
+      margin-top: 4px;
+      letter-spacing: -0.02em;
+    }
+    .kpi-sub {
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    /* Section Headers */
+    .section {
+      margin-top: 28px;
+    }
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .section-head h2 {
+      margin: 0;
+      font-size: 1.24rem;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .section-head .hint {
+      color: var(--text-muted);
+      font-size: 0.85rem;
+    }
+
+    /* Main Interactive Explorer */
+    .explorer-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1.85fr) minmax(320px, 0.95fr);
+      gap: 18px;
+      align-items: start;
+    }
+
+    .diagram-stage {
+      position: relative;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 18px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    #wire-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 10;
+    }
+
+    .layer {
+      position: relative;
+      z-index: 3;
+      border-radius: 14px;
+      padding: 14px;
+      margin-bottom: 14px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+    }
+    .layer:last-child { margin-bottom: 0; }
+    .layer-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+    }
+    .layer-badge {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+
+    .shell-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 10px 14px;
+      border-radius: 11px;
+      background: var(--core-soft);
+      border: 1px solid rgba(129, 140, 248, 0.35);
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .shell-bar:hover, .shell-bar.selected {
+      border-color: var(--core);
+      box-shadow: 0 0 0 2px var(--core-soft);
+    }
+
+    .node-grid {
+      display: grid;
+      gap: 9px;
+    }
+    .core-grid {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+    .bus-grid {
+      display: grid;
+      grid-template-columns: 1.5fr 1fr;
+      gap: 12px;
+    }
+    .chip-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+    .chip {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      padding: 5px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .chip.slot-chip { border-color: rgba(251, 191, 36, 0.35); }
+    .chip.event-chip { border-color: rgba(192, 132, 252, 0.35); }
+    .chip.highlight-slot {
+      background: var(--slot-soft);
+      border-color: var(--slot);
+      color: var(--slot);
+      font-weight: 700;
+    }
+    .chip.highlight-event {
+      background: var(--event-soft);
+      border-color: var(--event);
+      color: var(--event);
+      font-weight: 700;
+    }
+
+    .node-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 10px 11px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      position: relative;
+    }
+    .node-card:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-1px);
+    }
+    .node-card.selected {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+    }
+    .node-card.core-node.selected {
+      border-color: var(--core);
+      box-shadow: 0 0 0 2px var(--core-soft);
+    }
+    .node-card.related {
+      border-color: var(--slot);
+      background: linear-gradient(180deg, var(--bg-card), var(--slot-soft));
+    }
+    .node-card.disabled {
+      opacity: 0.42;
+      filter: grayscale(0.75);
+      border-style: dashed;
+    }
+    .node-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .node-name {
+      font-weight: 700;
+      font-size: 0.86rem;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .node-path {
+      font-family: var(--mono);
+      font-size: 0.71rem;
+      color: var(--text-muted);
+      margin-top: 3px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .node-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 7px;
+    }
+    .mini-tag {
+      font-size: 0.67rem;
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: var(--bg-soft);
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+
+    /* Module categories grid */
+    .mod-cat-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .cat-box {
+      border-radius: 12px;
+      padding: 11px;
+      border: 1px solid var(--border);
+      background: rgba(148, 163, 184, 0.03);
+    }
+    .cat-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 0.74rem;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 8px;
+    }
+    .cat-core_view .cat-head { color: var(--view); }
+    .cat-coaching .cat-head { color: var(--coaching); }
+    .cat-analysis .cat-head { color: var(--analysis); }
+    .cat-integration .cat-head { color: var(--integration); }
+
+    .cat-list {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+    }
+
+    /* Toggle switch */
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 34px;
+      height: 19px;
+      flex-shrink: 0;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      cursor: pointer;
+      inset: 0;
+      background: rgba(148, 163, 184, 0.35);
+      border-radius: 999px;
+      transition: 0.18s;
+    }
+    .slider::before {
+      content: "";
+      position: absolute;
+      height: 13px;
+      width: 13px;
+      left: 3px;
+      bottom: 3px;
+      background: #fff;
+      border-radius: 50%;
+      transition: 0.18s;
+    }
+    .switch input:checked + .slider { background: var(--ok); }
+    .switch input:checked + .slider::before { transform: translateX(15px); }
+
+    /* Inspector panel */
+    .inspector {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 18px;
+      box-shadow: var(--shadow);
+      position: sticky;
+      top: 16px;
+    }
+    .insp-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .insp-title {
+      margin: 0;
+      font-size: 1.12rem;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .insp-path {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--accent);
+      margin-top: 3px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 0.73rem;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    .pill-core { background: var(--core-soft); color: var(--core); }
+    .pill-core_view { background: var(--view-soft); color: var(--view); }
+    .pill-coaching { background: var(--coaching-soft); color: var(--coaching); }
+    .pill-analysis { background: var(--analysis-soft); color: var(--analysis); }
+    .pill-integration { background: var(--integration-soft); color: var(--integration); }
+    .pill-off { background: rgba(248, 113, 113, 0.15); color: var(--danger); }
+
+    .insp-section {
+      margin-top: 14px;
+    }
+    .insp-section h4 {
+      margin: 0 0 7px;
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+    }
+    .insp-list {
+      margin: 0;
+      padding-left: 18px;
+      font-size: 0.86rem;
+    }
+    .insp-list li { margin-bottom: 4px; }
+
+    .sidebar-sim {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+    .preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .preset-btn {
+      font-size: 0.74rem;
+      padding: 4px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-soft);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .preset-btn:hover { border-color: var(--accent); }
+    .nav-preview {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .nav-pill {
+      font-size: 0.77rem;
+      padding: 4px 9px;
+      border-radius: 8px;
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .nav-pill.core-page {
+      border-color: rgba(129, 140, 248, 0.45);
+      background: var(--core-soft);
+    }
+
+    /* Slot Matrix & Pipeline Cards */
+    .slot-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px 16px;
+      box-shadow: var(--shadow);
+    }
+    .slot-title {
+      font-family: var(--mono);
+      font-size: 0.84rem;
+      font-weight: 700;
+      color: var(--slot);
+      margin-bottom: 4px;
+    }
+    .slot-meta {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      margin-bottom: 10px;
+    }
+    .contrib-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 0.76rem;
+      padding: 4px 9px;
+      border-radius: 8px;
+      background: var(--bg-soft);
+      border: 1px solid var(--border);
+      margin: 0 5px 5px 0;
+    }
+    .contrib-pill.inactive {
+      opacity: 0.38;
+      text-decoration: line-through;
+    }
+
+    /* Pipeline SVG Box */
+    .pipeline-box {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 18px;
+      box-shadow: var(--shadow);
+      overflow-x: auto;
+    }
+    .timing-strip {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+    }
+    .timing-step {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 10px 12px;
+    }
+    .timing-step .t-val {
+      font-family: var(--mono);
+      font-weight: 800;
+      font-size: 1.05rem;
+      color: var(--accent);
+    }
+    .timing-step .t-lbl {
+      font-size: 0.78rem;
+      font-weight: 600;
+      margin-top: 2px;
+    }
+    .timing-step .t-sub {
+      font-size: 0.73rem;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    /* Benchmarks */
+    .bench-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .bench-row {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+    }
+    .bench-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .bench-name { font-weight: 700; font-size: 0.9rem; }
+    .bench-gain {
+      font-family: var(--mono);
+      font-size: 0.84rem;
+      font-weight: 800;
+      color: var(--ok);
+      background: rgba(34, 197, 94, 0.14);
+      padding: 2px 9px;
+      border-radius: 999px;
+    }
+    .bar-line {
+      display: grid;
+      grid-template-columns: 74px 1fr 98px;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.78rem;
+      margin-bottom: 6px;
+    }
+    .bar-track {
+      height: 10px;
+      border-radius: 999px;
+      background: var(--bg-soft);
+      overflow: hidden;
+    }
+    .bar-fill-before {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #94a3b8, #64748b);
+    }
+    .bar-fill-after {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #38bdf8, #22c55e);
+    }
+    .bar-val {
+      font-family: var(--mono);
+      text-align: right;
+      color: var(--text-muted);
+      font-size: 0.76rem;
+    }
+
+    .footer-note {
+      margin-top: 28px;
+      padding: 14px 18px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      font-size: 0.83rem;
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .footer-note code {
+      font-family: var(--mono);
+      color: var(--text);
+    }
+
+    @media (max-width: 1120px) {
+      .explorer-layout { grid-template-columns: 1fr; }
+      .inspector { position: static; }
+      .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .slot-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .timing-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 720px) {
+      .core-grid, .mod-cat-grid, .bus-grid, .bench-grid, .slot-grid, .kpi-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <h1>🏔️ RunningManager — Architecture Modulaire</h1>
+        <p>Explorateur visuel interactif : Socle <code>core/</code> + 9 <code>modules/</code> pluggables · DuckDB + Parquet ZSTD · Apache ECharts + LTTB · Fast Rebuild <code>forkserver/spawn</code></p>
+      </div>
+      <div class="top-actions">
+        <button class="btn" id="theme-toggle" type="button">☀️ Mode clair</button>
+      </div>
+    </header>
+
+    <section class="kpi-grid" aria-label="Indicateurs clés">
+      <div class="kpi-card">
+        <div class="kpi-label">Architecture</div>
+        <div class="kpi-val" style="color:var(--core)">Core + 9 Modules</div>
+        <div class="kpi-sub">Zéro import <code>core → modules</code> (AST)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Flux Activities (561)</div>
+        <div class="kpi-val" style="color:var(--view)">9,78 ms</div>
+        <div class="kpi-sub">121x plus rapide que CSV (1 184 ms)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Rebuild Cache Complet</div>
+        <div class="kpi-val" style="color:var(--ok)">5,98 s</div>
+        <div class="kpi-sub">10,65 ms/act · 103,3x (8 workers)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Stockage data/</div>
+        <div class="kpi-val" style="color:var(--integration)">72,85 Mo</div>
+        <div class="kpi-sub">-71,8 % vs 258 Mo (3 827 CSV)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Qualité & Parité</div>
+        <div class="kpi-val" style="color:var(--analysis)">45 / 45 tests</div>
+        <div class="kpi-sub">Écart ≤ 1,79e-16 · 0 warning fork</div>
+      </div>
+    </section>
+
+    <!-- SECTION 1: INTERACTIVE ARCHITECTURE MAP -->
+    <section class="section">
+      <div class="section-head">
+        <h2>🧩 1. Carte Interactive Core &amp; Modules</h2>
+        <span class="hint">Cliquez sur un bloc du Core, un module ou un slot pour inspecter ses fonctionnalités et tracer ses connexions. Activez/désactivez les interrupteurs pour simuler <strong>Settings → Modules</strong>.</span>
+      </div>
+
+      <div class="explorer-layout">
+        <div class="diagram-stage" id="diagram-stage">
+          <svg id="wire-svg" aria-hidden="true"></svg>
+
+          <!-- Layer 0: Shell -->
+          <div class="layer">
+            <div class="layer-title">
+              <span>Couche 1 — Coquille Streamlit</span>
+              <span class="layer-badge">app.py · 69 lignes</span>
+            </div>
+            <div class="shell-bar" data-node="app_shell" id="node-app_shell">
+              <div>
+                <strong>🚀 app.py</strong>
+                <span style="color:var(--text-muted);font-size:0.84rem;margin-left:8px;">Bootstrap <code>CoreAPI</code> · Thème · Construction dynamique de <code>st.navigation</code> selon les modules actifs</span>
+              </div>
+              <span class="pill pill-core">Point d'entrée unique</span>
+            </div>
+          </div>
+
+          <!-- Layer 1: Core -->
+          <div class="layer">
+            <div class="layer-title">
+              <span>Couche 2 — Socle Core (toujours actif · ne dépend jamais de modules/*)</span>
+              <span class="layer-badge">core/ · API publique</span>
+            </div>
+            <div class="node-grid core-grid" id="core-grid"></div>
+          </div>
+
+          <!-- Layer 2: Extension Bus (Slots + Events) -->
+          <div class="layer">
+            <div class="layer-title">
+              <span>Points d'extension découplés (UI Slots &amp; EventBus)</span>
+              <span class="layer-badge">6 Slots · 4 Événements typés</span>
+            </div>
+            <div class="bus-grid">
+              <div>
+                <div style="font-size:0.74rem;font-weight:700;color:var(--slot);margin-bottom:6px;">UI SLOTS DÉCLARATIFS</div>
+                <div class="chip-wrap" id="slot-chips"></div>
+              </div>
+              <div>
+                <div style="font-size:0.74rem;font-weight:700;color:var(--event);margin-bottom:6px;">EVENTBUS TYPÉ</div>
+                <div class="chip-wrap" id="event-chips"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Layer 3: 9 Pluggable Modules -->
+          <div class="layer">
+            <div class="layer-title">
+              <span>Couche 3 — 9 Modules Pluggables (Toggle ON/OFF à chaud)</span>
+              <span class="layer-badge">modules/*/manifest.py</span>
+            </div>
+            <div class="mod-cat-grid" id="modules-grid"></div>
+          </div>
+        </div>
+
+        <!-- Inspector & Live Sidebar Simulator -->
+        <aside class="inspector" aria-label="Inspecteur de composant">
+          <div id="inspector-content"></div>
+
+          <div class="sidebar-sim">
+            <h4 style="margin:0 0 8px;font-size:0.76rem;text-transform:uppercase;letter-spacing:0.06em;color:var(--text-muted);">
+              Simulation Navigation Streamlit (<span id="active-mod-count">9/9</span> modules actifs)
+            </h4>
+            <div class="preset-row">
+              <button class="preset-btn" data-preset="all" type="button">Tout actif (9)</button>
+              <button class="preset-btn" data-preset="analysis_only" type="button">Analyse pure (sans coaching)</button>
+              <button class="preset-btn" data-preset="core_only" type="button">Core minimal (0 module)</button>
+            </div>
+            <div class="nav-preview" id="nav-preview"></div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- SECTION 2: UI SLOTS MATRIX -->
+    <section class="section">
+      <div class="section-head">
+        <h2>🔌 2. Matrice des 6 UI Slots (réactive aux toggles)</h2>
+        <span class="hint">Les onglets utilisent un rendu paresseux via <code>st.segmented_control</code> (élimine les iframes ECharts 0 px).</span>
+      </div>
+      <div class="slot-grid" id="slot-matrix"></div>
+    </section>
+
+    <!-- SECTION 3: DATA & PARALLEL REBUILD PIPELINE -->
+    <section class="section">
+      <div class="section-head">
+        <h2>⚡ 3. Pipeline Données, Fast Rebuild (<code>forkserver/spawn</code>) &amp; Visualisation</h2>
+        <span class="hint">Stockage hybride DuckDB + Parquet ZSTD · Traitement mono-passe multi-cœurs portable &amp; thread-safe.</span>
+      </div>
+      <div class="pipeline-box">
+        <svg viewBox="0 0 1240 215" width="100%" style="min-width:860px;display:block;" role="img" aria-label="Pipeline de données et reconstruction parallèle">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+            </marker>
+          </defs>
+
+          <!-- Box 1: Sources -->
+          <rect x="10" y="22" width="205" height="170" rx="14" fill="rgba(251,146,60,0.12)" stroke="#fb923c" stroke-width="1.6" />
+          <text x="112" y="48" text-anchor="middle" fill="#fb923c" font-size="13" font-weight="800">1. SOURCES &amp; INGESTION</text>
+          <text x="24" y="76" fill="currentColor" font-size="12">• Strava OAuth API + ZIP GDPR</text>
+          <text x="24" y="98" fill="currentColor" font-size="12">• Garmin Connect (Fernet)</text>
+          <text x="24" y="120" fill="currentColor" font-size="12">• Garmin GDPR / FIT ZIP</text>
+          <text x="24" y="142" fill="currentColor" font-size="12">• GPX (trkpt/rtept) · TCX · GZ</text>
+          <text x="24" y="172" fill="#9aa7c7" font-size="11">core/ingestion/ (merge-safe)</text>
+
+          <line x1="215" y1="107" x2="255" y2="107" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)" />
+
+          <!-- Box 2: Storage -->
+          <rect x="260" y="22" width="250" height="170" rx="14" fill="rgba(129,140,248,0.12)" stroke="#818cf8" stroke-width="1.6" />
+          <text x="385" y="48" text-anchor="middle" fill="#818cf8" font-size="13" font-weight="800">2. DUCKDB + PARQUET ZSTD</text>
+          <text x="276" y="76" fill="currentColor" font-size="12">• running_manager.duckdb (ACID)</text>
+          <text x="276" y="96" fill="#9aa7c7" font-size="11">  15 tables + module_settings + deltas</text>
+          <text x="276" y="120" fill="currentColor" font-size="12">• parquet/*.parquet (ZSTD trié)</text>
+          <text x="276" y="140" fill="#9aa7c7" font-size="11">  timeseries, metrics_ts, laps, hr, speed</text>
+          <text x="276" y="172" fill="#22c55e" font-size="11" font-weight="700">72,85 Mo (-71,8 %) · Export CSV portable</text>
+
+          <line x1="510" y1="107" x2="550" y2="107" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)" />
+
+          <!-- Box 3: Fast Rebuild -->
+          <rect x="555" y="22" width="320" height="170" rx="14" fill="rgba(52,211,153,0.12)" stroke="#34d399" stroke-width="1.6" />
+          <text x="715" y="48" text-anchor="middle" fill="#34d399" font-size="13" font-weight="800">3. FAST REBUILD PORTABLE (x103)</text>
+          <text x="571" y="76" fill="currentColor" font-size="12">• forkserver (Linux/macOS) · spawn (Win)</text>
+          <text x="571" y="97" fill="currentColor" font-size="12">• Budget adaptatif : ≤ 8 workers &amp; RAM</text>
+          <text x="571" y="118" fill="currentColor" font-size="12">• PyArrow predicate pushdown par shard</text>
+          <text x="571" y="139" fill="currentColor" font-size="12">• Mono-passe NumPy + EM 1D GMM (90j)</text>
+          <text x="571" y="172" fill="#34d399" font-size="11" font-weight="700">5,98 s / 561 acts · Mono-act 226 ms (0 cascade)</text>
+
+          <line x1="875" y1="107" x2="915" y2="107" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)" />
+
+          <!-- Box 4: Visualization -->
+          <rect x="920" y="22" width="308" height="170" rx="14" fill="rgba(56,189,248,0.12)" stroke="#38bdf8" stroke-width="1.6" />
+          <text x="1074" y="48" text-anchor="middle" fill="#38bdf8" font-size="13" font-weight="800">4. UI ECHARTS + LTTB + PYDECK</text>
+          <text x="936" y="76" fill="currentColor" font-size="12">• Apache ECharts (Canvas GPU interactif)</text>
+          <text x="936" y="98" fill="currentColor" font-size="12">• Downsampling LTTB NumPy (≤ 1 500 pts)</text>
+          <text x="936" y="120" fill="currentColor" font-size="12">• Cartes GPS WebGL PyDeck</text>
+          <text x="936" y="142" fill="currentColor" font-size="12">• Slots lazy st.segmented_control</text>
+          <text x="936" y="172" fill="#9aa7c7" font-size="11">Altair / Matplotlib / Plotly supprimés</text>
+        </svg>
+
+        <div class="timing-strip">
+          <div class="timing-step">
+            <div class="t-val">9,5 ms</div>
+            <div class="t-lbl">Découverte Parquet</div>
+            <div class="t-sub">Index des 561 activityId</div>
+          </div>
+          <div class="timing-step">
+            <div class="t-val">3 927 ms</div>
+            <div class="t-lbl">Mono-passe (8 workers)</div>
+            <div class="t-sub">Minetti, Hampel 2D, Speed, FC</div>
+          </div>
+          <div class="timing-step">
+            <div class="t-val">303 ms</div>
+            <div class="t-lbl">Fusion Parquet ZSTD</div>
+            <div class="t-sub">Ordre garanti via _row_seq</div>
+          </div>
+          <div class="timing-step">
+            <div class="t-val">758 ms</div>
+            <div class="t-lbl">Agrégats DuckDB</div>
+            <div class="t-sub">activities / daily / weekly</div>
+          </div>
+          <div class="timing-step">
+            <div class="t-val">917 ms</div>
+            <div class="t-lbl">Zones HR (EM 1D)</div>
+            <div class="t-sub">559 fenêtres glissantes 90j</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: BENCHMARKS -->
+    <section class="section">
+      <div class="section-head">
+        <h2>📊 4. Benchmarks mesurés (Avant → Après sur 561 activités réelles)</h2>
+        <span class="hint">Toutes les valeurs proviennent de mesures réelles sur <code>data/</code> avec vérification de parité numérique.</span>
+      </div>
+      <div class="bench-grid" id="bench-grid"></div>
+    </section>
+
+    <footer class="footer-note">
+      <div>
+        <strong>Documentation associée :</strong> <code>docs/ARCHITECTURE.md</code> (GitHub &amp; agents IA) · <code>AGENTS.md</code> · <code>tests/test_architecture_and_parity.py</code>
+      </div>
+      <div>
+        Page autonome hors-ligne (zéro dépendance CDN) · RunningManager GPL-3.0-or-later
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    const CORE_NODES = [
+      {
+        id: "app_shell",
+        name: "app.py (Shell)",
+        icon: "🚀",
+        path: "app.py (69 lignes)",
+        category: "core",
+        description: "Coquille Streamlit ultra-légère : bootstrap CoreAPI, thème clair/sombre, navigation dynamique st.navigation.",
+        features: [
+          "Initialise la locale fr_FR, l'état de session et le thème CSS adaptatif.",
+          "Charge le singleton CoreAPI + les 9 manifestes via all_module_manifests().",
+          "Construit st.navigation à la volée à partir des 3 pages Core + pages des modules actifs.",
+          "Ne contient aucune logique métier ni import direct de page module."
+        ],
+        pages: ["Point d'entrée de toutes les pages"],
+        hostedSlots: [],
+        injectedSlots: [],
+        events: []
+      },
+      {
+        id: "core_api",
+        name: "CoreAPI",
+        icon: "🧭",
+        path: "core/api.py",
+        category: "core",
+        description: "Façade unique exposée par le Core à tous les modules (config, store, events, registry).",
+        features: [
+          "get_core_api() : singleton thread-safe indexé par data_dir.",
+          "create_core_api() : instance isolée pour tests automatisés et scripts.",
+          "ensure_migrated() : déclenche la migration CSV → DuckDB/Parquet de façon idempotente."
+        ],
+        pages: [],
+        hostedSlots: [],
+        injectedSlots: [],
+        events: []
+      },
+      {
+        id: "core_storage",
+        name: "DuckDB + Parquet",
+        icon: "🗄️",
+        path: "core/storage/duckdb_store.py",
+        category: "core",
+        description: "Moteur embarqué ACID (15 tables) + 5 datasets Parquet ZSTD triés par activityId + export CSV portable.",
+        features: [
+          "15 tables relationnelles DuckDB + _meta_versions + module_settings + 5 tables delta.",
+          "5 datasets Parquet ZSTD : timeseries, metrics_ts, laps, hr_zones, speed_profil.",
+          "Migration automatique lecture-seule depuis les anciens CSV au premier lancement.",
+          "Export CSV portable (décimales '.', exclut strictement la table secrets tokens)."
+        ],
+        pages: [],
+        hostedSlots: [],
+        injectedSlots: [],
+        events: []
+      },
+      {
+        id: "core_registry",
+        name: "ModuleRegistry",
+        icon: "🧩",
+        path: "core/modules/registry.py",
+        category: "core",
+        description: "Registre déclaratif des modules, persistance ON/OFF dans DuckDB et filtrage pages/slots/hooks.",
+        features: [
+          "Contrat ModuleManifest, PageSpec, SlotContribution, EventSubscription.",
+          "Persiste l'état activé/désactivé dans DuckDB (module_settings).",
+          "Résolution automatique des dépendances (depends_on).",
+          "Connecté à EventBus pour couper instantanément les handlers d'un module désactivé."
+        ],
+        pages: [],
+        hostedSlots: [],
+        injectedSlots: [],
+        events: []
+      },
+      {
+        id: "core_events",
+        name: "EventBus",
+        icon: "📡",
+        path: "core/events.py",
+        category: "core",
+        description: "Bus d'événements synchrone typé permettant le découplage complet entre modules.",
+        features: [
+          "4 événements typés : ActivitiesImported, MetricsRecomputed, PlannedSessionChanged, AthleteChanged.",
+          "Ignore automatiquement les abonnés appartenant à un module désactivé.",
+          "Isole les exceptions par handler pour ne jamais bloquer l'émetteur."
+        ],
+        pages: [],
+        hostedSlots: [],
+        injectedSlots: [],
+        events: ["ActivitiesImported", "MetricsRecomputed", "PlannedSessionChanged", "AthleteChanged"]
+      },
+      {
+        id: "core_ingestion",
+        name: "Ingestion Tracks",
+        icon: "📥",
+        path: "core/ingestion/",
+        category: "core",
+        description: "Parseur unifié multi-formats (FIT, GPX trkpt/rtept, TCX, GZ) et utilitaires de fusion sans perte.",
+        features: [
+          "Décode les traces GPS/FC/altitude FIT, GPX (avec fallback rtept), TCX et archives .gz.",
+          "Normalise les horodatages UTC et unités SI avant écriture Parquet.",
+          "Helpers merge-safe pour ré-importer une archive sans écraser les données existantes."
+        ],
+        pages: [],
+        hostedSlots: [],
+        injectedSlots: [],
+        events: []
+      },
+      {
+        id: "core_metrics",
+        name: "Metrics & Rebuild",
+        icon: "⚡",
+        path: "core/metrics/",
+        category: "core",
+        description: "Fast Rebuild portable forkserver/spawn (5,98 s / 561 acts) + 30 fonctions physiologiques réutilisables.",
+        features: [
+          "fast_rebuild.py : forkserver (POSIX) / spawn (Windows), budget CPU/RAM adaptatif (≤ 8 workers).",
+          "PyArrow predicate pushdown + calcul mono-passe NumPy/SciPy + EM 1D GMM sans sklearn.",
+          "Recalcul mono-activité sans cascade historique (169–226 ms) préservant hrZone_*.",
+          "physiological.py : 30 fonctions analytiques (PMC, ACWR, REDI, EF, découplage, Minetti, etc.)."
+        ],
+        pages: [],
+        hostedSlots: [],
+        injectedSlots: [],
+        events: ["MetricsRecomputed"]
+      },
+      {
+        id: "core_ui",
+        name: "UI ECharts & Slots",
+        icon: "🎨",
+        path: "core/ui/",
+        category: "core",
+        description: "Kit graphique Apache ECharts, LTTB NumPy vectorisé, thème clair/sombre et rendu paresseux des slots.",
+        features: [
+          "Builders Apache ECharts (légendes scrollables, zoom natif, adaptation clair/sombre).",
+          "lttb_downsample() : réduction vectorisée à ≤ 1 500 points sans perte visuelle des pics.",
+          "render_slot_tabs() : onglets paresseux st.segmented_control (évite les iframes 0 px).",
+          "Composants communs : sélecteur d'athlète, cartes KPI, design system CSS."
+        ],
+        pages: [],
+        hostedSlots: [],
+        injectedSlots: [],
+        events: []
+      },
+      {
+        id: "core_pages",
+        name: "Pages Core (3)",
+        icon: "🏠",
+        path: "core/pages/",
+        category: "core",
+        description: "3 pages toujours disponibles : Home, Athlete et Settings (toggles Modules, Coach & Données, Intégrations).",
+        features: [
+          "Home (/home) : synthèse rapide et cartes de navigation vers les modules actifs.",
+          "Athlete (/athlete) : profil athlète, FC repos/max, seuils de référence.",
+          "Settings (/settings) : onglet 🧩 Modules (activation ON/OFF), ⚙️ Coach & Données (export CSV portable, rebuild cache), 🔌 Intégrations."
+        ],
+        pages: ["🏔️ Running Manager (/home)", "👤 Athlete (/athlete)", "⚙️ Settings (/settings)"],
+        hostedSlots: ["settings.integrations"],
+        injectedSlots: [],
+        events: ["AthleteChanged"]
+      }
+    ];
+
+    const MODULES = [
+      {
+        id: "dashboard",
+        name: "Dashboard",
+        icon: "📊",
+        category: "core_view",
+        path: "modules/dashboard/",
+        description: "Charge d'entraînement (aigu/chronique), PMC (CTL/ATL/TSB), REDI et onglets analytiques.",
+        features: [
+          "Courbes ECharts charge aiguë (7j) / chronique (28j) en DistEq et TRIMP.",
+          "Modèle Performance Management Chart (CTL, ATL, TSB) et indice REDI.",
+          "Filtres multi-catégories (RUN, TRAIL_RUN, HIKE, BACKCOUNTRY_SKI) et plages temporelles.",
+          "Héberge le slot dashboard.tabs pour les modules d'analyse actifs."
+        ],
+        pages: [{ title: "Dashboard", icon: "📊", url: "/dashboard" }],
+        hostedSlots: ["dashboard.tabs"],
+        injectedSlots: [],
+        hooks: [],
+        offImpact: "Retire la page Dashboard de la barre latérale ; les autres vues et calculs restent intacts."
+      },
+      {
+        id: "activities",
+        name: "Activities",
+        icon: "🏃",
+        category: "core_view",
+        path: "modules/activities/",
+        description: "Flux d'activités DuckDB (< 10 ms), filtres avancés, détail timeseries ECharts, carte PyDeck et export GPX.",
+        features: [
+          "Flux paginé / groupé par mois en grille 3 colonnes via requête SQL DuckDB (9,78 ms).",
+          "Recherche texte, 6 sliders dynamiques (distance, D+, durée, DistEq, TRIMP, FC) et filtre multi-sports.",
+          "Page Détail : séries temporelles ECharts downsamplées LTTB, carte GPS PyDeck WebGL.",
+          "Export GPX 1.1 natif et recalcul ciblé de l'activité (sans cascade).",
+          "Héberge 3 slots : activities.footer, activity.detail.actions, activity.detail.tabs."
+        ],
+        pages: [
+          { title: "Activities", icon: "🏃", url: "/activities" },
+          { title: "Activity", icon: "📍", url: "/activity" }
+        ],
+        hostedSlots: ["activities.footer", "activity.detail.actions", "activity.detail.tabs"],
+        injectedSlots: [],
+        hooks: [],
+        offImpact: "Retire les pages Activities et Activity ; les contributions injectées dans leurs slots sont ignorées proprement."
+      },
+      {
+        id: "analytics",
+        name: "Analytics",
+        icon: "📈",
+        category: "core_view",
+        path: "modules/analytics/",
+        description: "Comparaison Prévu vs Réalisé (semaine/jour), répartition empilée par sport et sections analytiques.",
+        features: [
+          "Comparaisons Prévu vs Réalisé en temps, distance, DistEq et TRIMP.",
+          "Agrégation hebdomadaire ou journalière lue directement depuis DuckDB.",
+          "Graphique empilé de répartition par catégorie de sport.",
+          "Héberge le slot analytics.sections (enrichi par hr_zones)."
+        ],
+        pages: [{ title: "Analytics", icon: "📈", url: "/analytics" }],
+        hostedSlots: ["analytics.sections"],
+        injectedSlots: [],
+        hooks: [],
+        offImpact: "Retire la page Analytics du menu de navigation."
+      },
+      {
+        id: "planner",
+        name: "Planner & Coaching",
+        icon: "📅",
+        category: "coaching",
+        path: "modules/planner/",
+        description: "Calendrier hebdo, séances planifiées, éditeur d'intervalles, modèles, association RPE et comparaison intervalles.",
+        features: [
+          "Calendrier hebdomadaire avec création/édition de séances (EF, sortie longue, intervalles, course).",
+          "Éditeur d'intervalles structurés (échauffement, blocs répétables, récup) et bibliothèque de modèles.",
+          "Page Session dédiée avec liaison activité ↔ séance planifiée et suivi RPE.",
+          "Injecte 3 slots dans Activities : séances non liées, bouton Associer, onglet ⏱️ Intervalles."
+        ],
+        pages: [
+          { title: "Planner", icon: "📅", url: "/planner" },
+          { title: "Session", icon: "📝", url: "/session" },
+          { title: "Session Creator", icon: "🧱", url: "/session-creator" }
+        ],
+        hostedSlots: [],
+        injectedSlots: [
+          { slot: "activities.footer", label: "Séances planifiées non liées", order: 10 },
+          { slot: "activity.detail.actions", label: "Associer séance", order: 10 },
+          { slot: "activity.detail.tabs", label: "⏱️ Intervalles", order: 20 }
+        ],
+        hooks: [],
+        offImpact: "L'application bascule en mode suivi/analyse pur sans calendrier, ni formulaires de liaison, ni onglet Intervalles."
+      },
+      {
+        id: "race_pacing",
+        name: "Race Pacing",
+        icon: "⛰️",
+        category: "coaching",
+        path: "modules/race_pacing/",
+        description: "Planification de course GPX (trkpt/rtept), ravitaillements, replanification depuis activité et deltas segments.",
+        features: [
+          "Import de traces GPX (trkpt et fallback rtept) et découpage par ravitaillements / segments.",
+          "Profil d'altitude ECharts coloré par pente et estimation des temps de passage.",
+          "Action « Replanifier » depuis une activité réelle en pré-remplissant les allures historiques.",
+          "Onglet ⛰️ Comparaison Pacing : deltas temps/allure par segment entre plan et réalisé."
+        ],
+        pages: [{ title: "Race Pacing", icon: "⛰️", url: "/race-pacing" }],
+        hostedSlots: [],
+        injectedSlots: [
+          { slot: "activity.detail.actions", label: "Replanifier", order: 20 },
+          { slot: "activity.detail.tabs", label: "⛰️ Comparaison Pacing", order: 15 }
+        ],
+        hooks: [],
+        offImpact: "Retire la page Race Pacing ainsi que le bouton Replanifier et l'onglet Comparaison Pacing dans Activity."
+      },
+      {
+        id: "hr_zones",
+        name: "HR Zones (GMM)",
+        icon: "❤️",
+        category: "analysis",
+        path: "modules/hr_zones/",
+        description: "Détection GMM des zones cardiaques, évolution des frontières (90j) et temps passé par zone.",
+        features: [
+          "Modèle EM 1D pondéré en NumPy pur (fenêtre glissante 90 jours, sans dépendance sklearn).",
+          "Onglet ❤️ Zones HR dans le détail d'une activité (distribution + temps par zone Z1–Z5).",
+          "Onglet ❤️ Zones HR dans Dashboard (évolution historique des frontières cardiaques).",
+          "Section Temps passé par zone HR dans Analytics + réaction automatique à MetricsRecomputed."
+        ],
+        pages: [],
+        hostedSlots: [],
+        injectedSlots: [
+          { slot: "activity.detail.tabs", label: "❤️ Zones HR", order: 30 },
+          { slot: "dashboard.tabs", label: "❤️ Zones HR", order: 30 },
+          { slot: "analytics.sections", label: "Temps passé dans chaque zone HR", order: 20 }
+        ],
+        hooks: [{ event: "MetricsRecomputed", handler: "on_metrics_recomputed" }],
+        offImpact: "Supprime les 3 vues Zones HR (Activity, Dashboard, Analytics) et désactive son hook EventBus."
+      },
+      {
+        id: "speed_profile",
+        name: "Speed Profile & FC",
+        icon: "⚡",
+        category: "analysis",
+        path: "modules/speed_profile/",
+        description: "Profils de vitesse max (Minetti), clusters FC/vitesse et enveloppe d'endurance HRR vs durée.",
+        features: [
+          "Courbe de vitesse-équivalente maximale (Minetti) sur durées et distances de référence.",
+          "Analyse clusters FC vs vitesse et régression de l'enveloppe d'endurance HRR.",
+          "Onglet ⚡ Profil Vitesse dans Activity et onglet ⚡ Vitesse & Endurance HRR dans Dashboard.",
+          "Abonné à MetricsRecomputed pour maintenir ses agrégats synchronisés."
+        ],
+        pages: [],
+        hostedSlots: [],
+        injectedSlots: [
+          { slot: "activity.detail.tabs", label: "⚡ Profil Vitesse", order: 40 },
+          { slot: "dashboard.tabs", label: "⚡ Vitesse & Endurance HRR", order: 20 }
+        ],
+        hooks: [{ event: "MetricsRecomputed", handler: "on_metrics_recomputed" }],
+        offImpact: "Retire les onglets Profil Vitesse / Endurance HRR et coupe son hook EventBus."
+      },
+      {
+        id: "integrations_strava",
+        name: "Strava Sync & Archive",
+        icon: "🟠",
+        category: "integration",
+        path: "modules/integrations_strava/",
+        description: "Synchronisation OAuth Strava API, reconstruction cache et import archive GDPR ZIP.",
+        features: [
+          "Authentification OAuth2 Strava avec chiffrement Fernet des tokens (table tokens).",
+          "Synchronisation incrémentale API + récupération streams haute fréquence.",
+          "Import complet d'archive GDPR Strava (.zip : CSV + FIT/GPX/TCX/GZ) sans écrasement.",
+          "Déclenchement du Fast Rebuild cache et publication d'ActivitiesImported."
+        ],
+        pages: [],
+        hostedSlots: [],
+        injectedSlots: [
+          { slot: "settings.integrations", label: "Strava", order: 10 }
+        ],
+        hooks: [],
+        offImpact: "Retire la section Strava dans Settings → Intégrations sans affecter les activités déjà importées."
+      },
+      {
+        id: "integrations_garmin",
+        name: "Garmin Sync & Archive",
+        icon: "🔵",
+        category: "integration",
+        path: "modules/integrations_garmin/",
+        description: "Synchronisation API Garmin Connect (tokens Fernet) et import archive GDPR / FIT ZIP.",
+        features: [
+          "Connexion API Garmin Connect avec stockage chiffré Fernet des jetons (jamais en clair).",
+          "Import direct d'archives GDPR Garmin ou dossiers de fichiers .fit compressés en ZIP.",
+          "Normalisation des sports Garmin et compatibilité horodatages UTC / naive.",
+          "Publication d'ActivitiesImported sur l'EventBus après import."
+        ],
+        pages: [],
+        hostedSlots: [],
+        injectedSlots: [
+          { slot: "settings.integrations", label: "Garmin Connect", order: 20 }
+        ],
+        hooks: [],
+        offImpact: "Retire la section Garmin Connect dans Settings → Intégrations sans toucher aux données stockées."
+      }
+    ];
+
+    const SLOTS = [
+      { id: "dashboard.tabs", host: "dashboard", hostLabel: "Dashboard", mode: "Lazy st.segmented_control" },
+      { id: "activities.footer", host: "activities", hostLabel: "Activities", mode: "Sections empilées" },
+      { id: "activity.detail.actions", host: "activities", hostLabel: "Activity (Détail)", mode: "Boutons d'action inline" },
+      { id: "activity.detail.tabs", host: "activities", hostLabel: "Activity (Détail)", mode: "Lazy st.segmented_control" },
+      { id: "analytics.sections", host: "analytics", hostLabel: "Analytics", mode: "Sections empilées" },
+      { id: "settings.integrations", host: "core_pages", hostLabel: "Settings (Core)", mode: "Sections intégrations" }
+    ];
+
+    const EVENTS = [
+      { id: "ActivitiesImported", payload: "athlete_id, activity_ids, source", emitters: ["integrations_strava", "integrations_garmin"] },
+      { id: "MetricsRecomputed", payload: "athlete_id, activity_ids", emitters: ["core_metrics"] },
+      { id: "PlannedSessionChanged", payload: "athlete_id, affected_date", emitters: ["planner"] },
+      { id: "AthleteChanged", payload: "athlete_id", emitters: ["core_pages"] }
+    ];
+
+    const BENCHMARKS = [
+      { name: "Flux Activities (561 sorties)", before: "1 184 ms", after: "9,78 ms", gain: "121x", pctAfter: 2.5 },
+      { name: "Scan timeseries (50 acts, 84k pts)", before: "937,6 ms", after: "45,10 ms", gain: "20,8x", pctAfter: 5.2 },
+      { name: "Empreinte disque data/", before: "258 Mo", after: "72,85 Mo", gain: "-71,8 %", pctAfter: 28.2 },
+      { name: "Rebuild complet (561 acts, 8 workers)", before: "~10 min", after: "5,98 s", gain: "103,3x", pctAfter: 2.5 },
+      { name: "Recalcul 1 activité récente", before: "1 646 ms", after: "169 ms", gain: "9,7x", pctAfter: 10.3 },
+      { name: "Recalcul 1 activité ancienne (avr. 2024)", before: "169 s", after: "226 ms", gain: "747x", pctAfter: 1.8 }
+    ];
+
+    const CAT_META = {
+      core_view: { label: "Vues principales (core_view)", color: "var(--view)" },
+      coaching: { label: "Coaching & Course (coaching)", color: "var(--coaching)" },
+      analysis: { label: "Analyses (analysis · sans page)", color: "var(--analysis)" },
+      integration: { label: "Connecteurs (integration)", color: "var(--integration)" }
+    };
+
+    const state = {
+      selectedType: "module", // "core" | "module" | "slot" | "event"
+      selectedId: "activities",
+      enabled: Object.fromEntries(MODULES.map(m => [m.id, true]))
+    };
+
+    function getNodeById(id) {
+      return CORE_NODES.find(n => n.id === id) || MODULES.find(m => m.id === id);
+    }
+
+    function renderCoreGrid() {
+      const grid = document.getElementById("core-grid");
+      grid.innerHTML = "";
+      CORE_NODES.filter(n => n.id !== "app_shell").forEach(node => {
+        const div = document.createElement("div");
+        div.className = "node-card core-node" + (state.selectedId === node.id ? " selected" : "");
+        div.id = "node-" + node.id;
+        div.innerHTML = `
+          <div class="node-top">
+            <div class="node-name">${node.icon} ${node.name}</div>
+          </div>
+          <div class="node-path">${node.path}</div>
+        `;
+        div.addEventListener("click", () => selectItem("core", node.id));
+        grid.appendChild(div);
+      });
+      const shell = document.getElementById("node-app_shell");
+      shell.classList.toggle("selected", state.selectedId === "app_shell");
+    }
+
+    function renderBusChips() {
+      const slotWrap = document.getElementById("slot-chips");
+      slotWrap.innerHTML = "";
+      SLOTS.forEach(s => {
+        const el = document.createElement("button");
+        el.type = "button";
+        el.className = "chip slot-chip";
+        el.id = "slot-" + s.id.replace(/\./g, "_");
+        el.textContent = "🔌 " + s.id;
+        el.addEventListener("click", () => selectItem("slot", s.id));
+        slotWrap.appendChild(el);
+      });
+
+      const evWrap = document.getElementById("event-chips");
+      evWrap.innerHTML = "";
+      EVENTS.forEach(ev => {
+        const el = document.createElement("button");
+        el.type = "button";
+        el.className = "chip event-chip";
+        el.id = "event-" + ev.id;
+        el.textContent = "📡 " + ev.id;
+        el.addEventListener("click", () => selectItem("event", ev.id));
+        evWrap.appendChild(el);
+      });
+    }
+
+    function renderModulesGrid() {
+      const container = document.getElementById("modules-grid");
+      container.innerHTML = "";
+      Object.keys(CAT_META).forEach(cat => {
+        const box = document.createElement("div");
+        box.className = `cat-box cat-${cat}`;
+        const mods = MODULES.filter(m => m.category === cat);
+        const activeCount = mods.filter(m => state.enabled[m.id]).length;
+        box.innerHTML = `
+          <div class="cat-head">
+            <span>${CAT_META[cat].label}</span>
+            <span>${activeCount}/${mods.length}</span>
+          </div>
+          <div class="cat-list"></div>
+        `;
+        const list = box.querySelector(".cat-list");
+        mods.forEach(m => {
+          const isOn = state.enabled[m.id];
+          const card = document.createElement("div");
+          card.className = "node-card" +
+            (state.selectedId === m.id ? " selected" : "") +
+            (isOn ? "" : " disabled");
+          card.id = "node-" + m.id;
+
+          const tags = [];
+          if (m.pages.length) tags.push(`${m.pages.length} page${m.pages.length > 1 ? "s" : ""}`);
+          if (m.hostedSlots.length) tags.push(`héberge ${m.hostedSlots.length} slot${m.hostedSlots.length > 1 ? "s" : ""}`);
+          if (m.injectedSlots.length) tags.push(`injecte ${m.injectedSlots.length} slot${m.injectedSlots.length > 1 ? "s" : ""}`);
+          if (m.hooks.length) tags.push(`${m.hooks.length} hook`);
+
+          card.innerHTML = `
+            <div class="node-top">
+              <div class="node-name">${m.icon} ${m.name}</div>
+              <label class="switch" title="Activer / désactiver ${m.name}">
+                <input type="checkbox" ${isOn ? "checked" : ""} />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="node-path">${m.path}</div>
+            <div class="node-tags">${tags.map(t => `<span class="mini-tag">${t}</span>`).join("")}</div>
+          `;
+          card.addEventListener("click", (e) => {
+            if (e.target.closest(".switch")) return;
+            selectItem("module", m.id);
+          });
+          const toggle = card.querySelector("input");
+          toggle.addEventListener("change", () => {
+            state.enabled[m.id] = toggle.checked;
+            refreshAll();
+          });
+          list.appendChild(card);
+        });
+        container.appendChild(box);
+      });
+    }
+
+    function renderInspector() {
+      const box = document.getElementById("inspector-content");
+      if (state.selectedType === "slot") {
+        const s = SLOTS.find(x => x.id === state.selectedId);
+        const contribs = MODULES
+          .flatMap(m => m.injectedSlots.filter(i => i.slot === s.id).map(i => ({ mod: m, ...i })))
+          .sort((a, b) => a.order - b.order);
+        box.innerHTML = `
+          <div class="insp-header">
+            <div>
+              <h3 class="insp-title">🔌 ${s.id}</h3>
+              <div class="insp-path">Hébergé par : ${s.hostLabel} · ${s.mode}</div>
+            </div>
+            <span class="pill" style="background:var(--slot-soft);color:var(--slot)">UI Slot</span>
+          </div>
+          <div class="insp-section">
+            <h4>Modules contributeurs (triés par order)</h4>
+            <ul class="insp-list">
+              ${contribs.map(c => `
+                <li style="${state.enabled[c.mod.id] ? "" : "opacity:0.45;text-decoration:line-through;"}">
+                  <strong>${c.mod.icon} ${c.mod.name}</strong> → « ${c.label} » <code>(order=${c.order})</code>
+                </li>
+              `).join("")}
+            </ul>
+          </div>
+        `;
+        return;
+      }
+
+      if (state.selectedType === "event") {
+        const ev = EVENTS.find(x => x.id === state.selectedId);
+        const subs = MODULES.filter(m => m.hooks.some(h => h.event === ev.id));
+        box.innerHTML = `
+          <div class="insp-header">
+            <div>
+              <h3 class="insp-title">📡 ${ev.id}</h3>
+              <div class="insp-path">core/events.py</div>
+            </div>
+            <span class="pill" style="background:var(--event-soft);color:var(--event)">DomainEvent</span>
+          </div>
+          <div class="insp-section">
+            <h4>Payload</h4>
+            <code>${ev.payload}</code>
+          </div>
+          <div class="insp-section">
+            <h4>Abonnés déclarés</h4>
+            ${subs.length ? `<ul class="insp-list">${subs.map(m => `
+              <li style="${state.enabled[m.id] ? "" : "opacity:0.45;text-decoration:line-through;"}">
+                <strong>${m.icon} ${m.name}</strong> — <code>${m.hooks.find(h => h.event === ev.id).handler}</code>
+              </li>`).join("")}</ul>` : `<p style="font-size:0.85rem;color:var(--text-muted);margin:0;">Événement ouvert — prêt pour tout futur module sans modifier le Core.</p>`}
+          </div>
+        `;
+        return;
+      }
+
+      const item = getNodeById(state.selectedId);
+      const isMod = MODULES.some(m => m.id === item.id);
+      const isOn = !isMod || state.enabled[item.id];
+      const pillClass = isOn ? `pill-${item.category}` : "pill-off";
+      const pillText = isMod ? (isOn ? item.category : "DÉSACTIVÉ") : "CORE (toujours actif)";
+
+      let pagesHtml = "";
+      if (item.pages && item.pages.length) {
+        const list = item.pages.map(p => typeof p === "string"
+          ? `<li>${p}</li>`
+          : `<li>${p.icon} <strong>${p.title}</strong> <code>${p.url}</code></li>`).join("");
+        pagesHtml = `<div class="insp-section"><h4>Pages exposées</h4><ul class="insp-list">${list}</ul></div>`;
+      }
+
+      let slotsHtml = "";
+      if ((item.hostedSlots && item.hostedSlots.length) || (item.injectedSlots && item.injectedSlots.length)) {
+        const h = (item.hostedSlots || []).map(s => `<li>Héberge <code>${s}</code></li>`).join("");
+        const inj = (item.injectedSlots || []).map(s => `<li>Injecte <code>${s.slot}</code> → « ${s.label} » (order=${s.order})</li>`).join("");
+        slotsHtml = `<div class="insp-section"><h4>Connexions UI Slots</h4><ul class="insp-list">${h}${inj}</ul></div>`;
+      }
+
+      let hooksHtml = "";
+      if (item.hooks && item.hooks.length) {
+        hooksHtml = `<div class="insp-section"><h4>Hooks EventBus</h4><ul class="insp-list">${item.hooks.map(h => `<li>Écoute <code>${h.event}</code> → <code>${h.handler}</code></li>`).join("")}</ul></div>`;
+      }
+
+      let offHtml = "";
+      if (isMod) {
+        offHtml = `<div class="insp-section"><h4>Si désactivé dans Settings → Modules</h4><p style="margin:0;font-size:0.84rem;color:var(--text-muted);">${item.offImpact}</p></div>`;
+      }
+
+      box.innerHTML = `
+        <div class="insp-header">
+          <div>
+            <h3 class="insp-title">${item.icon} ${item.name}</h3>
+            <div class="insp-path">${item.path}</div>
+          </div>
+          <span class="pill ${pillClass}">${pillText}</span>
+        </div>
+        <p style="font-size:0.87rem;color:var(--text-muted);margin:10px 0 0;">${item.description}</p>
+        <div class="insp-section">
+          <h4>Fonctionnalités incluses</h4>
+          <ul class="insp-list">${item.features.map(f => `<li>${f}</li>`).join("")}</ul>
+        </div>
+        ${pagesHtml}
+        ${slotsHtml}
+        ${hooksHtml}
+        ${offHtml}
+      `;
+    }
+
+    function renderSidebarSim() {
+      const enabledCount = MODULES.filter(m => state.enabled[m.id]).length;
+      document.getElementById("active-mod-count").textContent = `${enabledCount}/${MODULES.length}`;
+
+      const nav = document.getElementById("nav-preview");
+      const items = [
+        { icon: "🏔️", title: "Running Manager", core: true }
+      ];
+      MODULES.forEach(m => {
+        if (!state.enabled[m.id]) return;
+        m.pages.forEach(p => items.push({ icon: p.icon, title: p.title, core: false }));
+      });
+      items.push({ icon: "👤", title: "Athlete", core: true });
+      items.push({ icon: "⚙️", title: "Settings", core: true });
+
+      nav.innerHTML = items.map(it =>
+        `<span class="nav-pill ${it.core ? "core-page" : ""}">${it.icon} ${it.title}</span>`
+      ).join("");
+    }
+
+    function renderSlotMatrix() {
+      const grid = document.getElementById("slot-matrix");
+      grid.innerHTML = "";
+      SLOTS.forEach(s => {
+        const hostActive = s.host === "core_pages" || state.enabled[s.host];
+        const contribs = MODULES
+          .flatMap(m => m.injectedSlots.filter(i => i.slot === s.id).map(i => ({ mod: m, ...i })))
+          .sort((a, b) => a.order - b.order);
+
+        const card = document.createElement("div");
+        card.className = "card";
+        card.style.opacity = hostActive ? "1" : "0.48";
+        card.innerHTML = `
+          <div class="slot-title">🔌 ${s.id}</div>
+          <div class="slot-meta">Hôte : <strong>${s.hostLabel}</strong> ${hostActive ? "" : "(désactivé)"} · ${s.mode}</div>
+          <div>
+            ${contribs.map(c => {
+              const active = hostActive && state.enabled[c.mod.id];
+              return `<span class="contrib-pill ${active ? "" : "inactive"}">${c.mod.icon} ${c.mod.name} · ${c.label}</span>`;
+            }).join("")}
+          </div>
+        `;
+        card.style.cursor = "pointer";
+        card.addEventListener("click", () => selectItem("slot", s.id));
+        grid.appendChild(card);
+      });
+    }
+
+    function renderBenchmarks() {
+      const grid = document.getElementById("bench-grid");
+      grid.innerHTML = BENCHMARKS.map(b => `
+        <div class="bench-row">
+          <div class="bench-top">
+            <span class="bench-name">${b.name}</span>
+            <span class="bench-gain">${b.gain}</span>
+          </div>
+          <div class="bar-line">
+            <span>Avant</span>
+            <div class="bar-track"><div class="bar-fill-before" style="width:100%"></div></div>
+            <span class="bar-val">${b.before}</span>
+          </div>
+          <div class="bar-line" style="margin-bottom:0">
+            <span>Après</span>
+            <div class="bar-track"><div class="bar-fill-after" style="width:${b.pctAfter}%"></div></div>
+            <span class="bar-val" style="color:var(--ok);font-weight:700">${b.after}</span>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function drawConnections() {
+      const stage = document.getElementById("diagram-stage");
+      const svg = document.getElementById("wire-svg");
+      const rect = stage.getBoundingClientRect();
+      svg.setAttribute("viewBox", `0 0 ${rect.width} ${rect.height}`);
+      svg.innerHTML = "";
+
+      // Clear previous highlights
+      document.querySelectorAll(".chip").forEach(c => c.classList.remove("highlight-slot", "highlight-event"));
+      document.querySelectorAll(".node-card").forEach(c => c.classList.remove("related"));
+
+      const pairs = []; // { fromEl, toEl, color, dashed }
+
+      if (state.selectedType === "module") {
+        const mod = MODULES.find(m => m.id === state.selectedId);
+        const modEl = document.getElementById("node-" + mod.id);
+        const active = state.enabled[mod.id];
+
+        // Module -> CoreAPI
+        const apiEl = document.getElementById("node-core_api");
+        if (modEl && apiEl) pairs.push({ fromEl: modEl, toEl: apiEl, color: "#818cf8", dashed: !active });
+
+        mod.hostedSlots.forEach(s => {
+          const sEl = document.getElementById("slot-" + s.replace(/\./g, "_"));
+          if (sEl) {
+            sEl.classList.add("highlight-slot");
+            pairs.push({ fromEl: modEl, toEl: sEl, color: "#fbbf24", dashed: !active });
+          }
+        });
+        mod.injectedSlots.forEach(i => {
+          const sEl = document.getElementById("slot-" + i.slot.replace(/\./g, "_"));
+          if (sEl) {
+            sEl.classList.add("highlight-slot");
+            pairs.push({ fromEl: modEl, toEl: sEl, color: "#34d399", dashed: !active });
+          }
+          const slotMeta = SLOTS.find(x => x.id === i.slot);
+          if (slotMeta) {
+            const hostEl = document.getElementById("node-" + slotMeta.host);
+            if (hostEl) hostEl.classList.add("related");
+          }
+        });
+        mod.hooks.forEach(h => {
+          const eEl = document.getElementById("event-" + h.event);
+          if (eEl) {
+            eEl.classList.add("highlight-event");
+            pairs.push({ fromEl: modEl, toEl: eEl, color: "#c084fc", dashed: !active });
+          }
+        });
+      } else if (state.selectedType === "slot") {
+        const s = SLOTS.find(x => x.id === state.selectedId);
+        const sEl = document.getElementById("slot-" + s.id.replace(/\./g, "_"));
+        if (sEl) sEl.classList.add("highlight-slot");
+        const hostEl = document.getElementById("node-" + s.host);
+        if (hostEl && sEl) {
+          hostEl.classList.add("related");
+          pairs.push({ fromEl: hostEl, toEl: sEl, color: "#fbbf24", dashed: false });
+        }
+        MODULES.forEach(m => {
+          if (m.injectedSlots.some(i => i.slot === s.id)) {
+            const mEl = document.getElementById("node-" + m.id);
+            if (mEl && sEl) {
+              mEl.classList.add("related");
+              pairs.push({ fromEl: mEl, toEl: sEl, color: "#34d399", dashed: !state.enabled[m.id] });
+            }
+          }
+        });
+      } else if (state.selectedType === "event") {
+        const ev = EVENTS.find(x => x.id === state.selectedId);
+        const eEl = document.getElementById("event-" + ev.id);
+        if (eEl) eEl.classList.add("highlight-event");
+        ev.emitters.forEach(em => {
+          const el = document.getElementById("node-" + em);
+          if (el && eEl) {
+            el.classList.add("related");
+            pairs.push({ fromEl: el, toEl: eEl, color: "#38bdf8", dashed: false });
+          }
+        });
+        MODULES.forEach(m => {
+          if (m.hooks.some(h => h.event === ev.id)) {
+            const mEl = document.getElementById("node-" + m.id);
+            if (mEl && eEl) {
+              mEl.classList.add("related");
+              pairs.push({ fromEl: mEl, toEl: eEl, color: "#c084fc", dashed: !state.enabled[m.id] });
+            }
+          }
+        });
+      } else if (state.selectedType === "core" && state.selectedId === "core_pages") {
+        const cEl = document.getElementById("node-core_pages");
+        const sEl = document.getElementById("slot-settings_integrations");
+        if (cEl && sEl) {
+          sEl.classList.add("highlight-slot");
+          pairs.push({ fromEl: cEl, toEl: sEl, color: "#fbbf24", dashed: false });
+        }
+      }
+
+      pairs.forEach(p => {
+        const r1 = p.fromEl.getBoundingClientRect();
+        const r2 = p.toEl.getBoundingClientRect();
+        const x1 = r1.left - rect.left + r1.width / 2;
+        const x2 = r2.left - rect.left + r2.width / 2;
+        const fromBelow = r1.top > r2.top;
+        const y1 = (fromBelow ? r1.top : r1.bottom) - rect.top;
+        const y2 = (fromBelow ? r2.bottom : r2.top) - rect.top;
+        const dy = Math.max(24, Math.abs(y2 - y1) * 0.45) * (fromBelow ? -1 : 1);
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        path.setAttribute("d", `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`);
+        path.setAttribute("fill", "none");
+        path.setAttribute("stroke", p.color);
+        path.setAttribute("stroke-width", "2.2");
+        path.setAttribute("stroke-opacity", p.dashed ? "0.35" : "0.85");
+        if (p.dashed) path.setAttribute("stroke-dasharray", "5 5");
+        svg.appendChild(path);
+
+        [[x1, y1], [x2, y2]].forEach(([cx, cy]) => {
+          const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+          dot.setAttribute("cx", cx);
+          dot.setAttribute("cy", cy);
+          dot.setAttribute("r", "3.5");
+          dot.setAttribute("fill", p.color);
+          dot.setAttribute("fill-opacity", p.dashed ? "0.4" : "0.95");
+          svg.appendChild(dot);
+        });
+      });
+    }
+
+    function selectItem(type, id) {
+      state.selectedType = type;
+      state.selectedId = id;
+      refreshAll();
+    }
+
+    function refreshAll() {
+      renderCoreGrid();
+      renderModulesGrid();
+      renderInspector();
+      renderSidebarSim();
+      renderSlotMatrix();
+      requestAnimationFrame(drawConnections);
+    }
+
+    // Event bindings
+    document.getElementById("node-app_shell").addEventListener("click", () => selectItem("core", "app_shell"));
+
+    document.querySelectorAll(".preset-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const preset = btn.dataset.preset;
+        MODULES.forEach(m => {
+          if (preset === "all") state.enabled[m.id] = true;
+          else if (preset === "core_only") state.enabled[m.id] = false;
+          else if (preset === "analysis_only") state.enabled[m.id] = m.category !== "coaching";
+        });
+        refreshAll();
+      });
+    });
+
+    const themeBtn = document.getElementById("theme-toggle");
+    themeBtn.addEventListener("click", () => {
+      const html = document.documentElement;
+      const isDark = html.getAttribute("data-theme") === "dark";
+      html.setAttribute("data-theme", isDark ? "light" : "dark");
+      themeBtn.textContent = isDark ? "🌙 Mode sombre" : "☀️ Mode clair";
+    });
+
+    window.addEventListener("resize", () => requestAnimationFrame(drawConnections));
+
+    // Initial render
+    renderBusChips();
+    renderBenchmarks();
+    refreshAll();
+  </script>
+</body>
+</html>

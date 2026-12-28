@@ -10,7 +10,7 @@ Guidelines for AI coding agents working in this repository (Running Manager).
 - Visualization: Apache ECharts (`streamlit-echarts`) with LTTB downsampling + PyDeck maps
 - Locale: UI shows fr-FR formatting (decimal comma); portable CSV exports persist with `.`
 
-See `.taskmaster/docs/prd.txt` for full requirements.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (and visual interactive guide [docs/architecture.html](docs/architecture.html)) for the full modular architecture, slots, events, storage, and benchmarks. See `.taskmaster/docs/prd.txt` for original product requirements.
 
 ## Directory Navigation
 

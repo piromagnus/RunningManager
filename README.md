@@ -182,69 +182,56 @@ ruff format .
 
 ## Architecture
 
+> **Full Architecture Documentation**: read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete Core + 9 Pluggable Modules guide, UI Slots, EventBus wiring, DuckDB/Parquet pipeline, and benchmarks — or open [`docs/architecture.html`](docs/architecture.html) in your browser for the interactive visual version.
+
 ### High-Level Overview
+
+RunningManager uses a strict 3-layer **Core + Pluggable Modules** architecture backed by **DuckDB + ZSTD Parquet** and **Apache ECharts + LTTB**:
 
 ```bash
 RunningManager/
-├── app.py (Streamlit entry)
-├── pages/ (UI multi-page app)
-│   ├── Planner.py: Session planning
-│   ├── Dashboard.py: Training load trends
-│   ├── Analytics.py: Planned vs actual analysis
-│   ├── Activities.py: Activity feed & linking
-│   └── Settings.py: Integrations & config
-├── widgets/ (Reusable UI components)
-│   ├── athlete_selector.py: Athlete selection widget
-│   ├── session_forms.py: Session type form renderers
-│   ├── template_selector.py: Template selection UI
-│   ├── comparison_panel.py: Activity comparison display
-│   └── ...
-├── graph/ (Visualization components)
-│   ├── training_load.py: Acute/chronic load charts
-│   ├── hr_speed.py: HR vs Speed scatter plots
-│   ├── elevation.py: Elevation profile with grade coloring
-│   ├── analytics.py: Planned vs actual bar charts
-│   └── ...
-├── services/ (Domain logic)
-│   ├── planner_service.py: Estimation (pace, distance, TRIMP)
-│   ├── metrics_service.py: Metrics pipeline
-│   ├── analytics_service.py: Analytics computations
-│   ├── strava_service.py: OAuth & sync
-│   ├── dashboard_data_service.py: Dashboard data loading
-│   └── ...
-├── persistence/ (CSV storage)
-│   ├── csv_storage.py: Pandas + portalocker IO
-│   └── repositories.py: CRUD repos
-└── utils/ (Helpers)
-    ├── config.py: Env loading & secrets
-    ├── formatting.py: fr-FR locale display
-    ├── segments.py: Segment merging utilities
-    ├── dashboard_state.py: Dashboard state management
-    ├── elevation_preprocessing.py: Elevation data preprocessing
-    └── ...
+├── app.py                      # Minimal Streamlit shell (69 lines, dynamic st.navigation)
+├── core/                       # Always-on foundation (NEVER imports modules.*)
+│   ├── api.py                  # CoreAPI singleton façade
+│   ├── config.py / security.py # .env config, redact(), Fernet token encryption
+│   ├── events.py               # Typed EventBus (skips disabled modules automatically)
+│   ├── storage/duckdb_store.py # Embedded DuckDB + ZSTD Parquet + CSV migration & export
+│   ├── modules/                # ModuleManifest contract + ModuleRegistry (hot toggles)
+│   ├── ingestion/              # Shared FIT/GPX/TCX/GZ parser & merge helpers
+│   ├── metrics/                # MetricsEngine, portable forkserver/spawn fast_rebuild, 30 physio helpers
+│   ├── ui/                     # Apache ECharts builders, LTTB downsampling, theme, lazy slots
+│   └── pages/                  # Core pages: Home, Athlete, Settings (Modules, Coach/Data, Integrations)
+├── modules/                    # 9 pluggable modules (toggleable in Settings -> Modules)
+│   ├── dashboard/              # Training load, PMC (CTL/ATL/TSB), REDI + dashboard.tabs slot
+│   ├── activities/             # DuckDB activity feed (<10 ms), ECharts detail, PyDeck map, GPX export
+│   ├── analytics/              # Planned vs actual comparison, sport breakdown + analytics.sections slot
+│   ├── planner/                # Weekly calendar, Session, Session Creator, templates, RPE & intervals
+│   ├── race_pacing/            # GPX race pacing (trkpt/rtept), replan from activity, segment deltas
+│   ├── hr_zones/               # 1D weighted EM GMM HR zones (slots + MetricsRecomputed hook)
+│   ├── speed_profile/          # Minetti speed profile & HRR endurance envelope (slots + hook)
+│   ├── integrations_strava/    # Strava OAuth API sync & GDPR ZIP archive import
+│   └── integrations_garmin/    # Garmin Connect API (Fernet tokens) & GDPR/FIT ZIP archive import
+├── services/                   # Domain computation services
+├── persistence/                # Repository schemas & DuckDB-backed repositories
+├── widgets/ & ui/              # Reusable coaching forms and interval editor
+├── utils/                      # Formatting (fr-FR), GPX parser/exporter, helpers
+└── docs/
+    ├── ARCHITECTURE.md         # Detailed architecture guide (GitHub + AI agents)
+    └── architecture.html       # Interactive offline visual explorer
 ```
 
-### Data Model
+### Data Model & Storage
 
-**CSV Tables** (stored in `DATA_DIR`, default `./data/`):
-
-- `activities.csv`: Imported from Strava/Garmin
-- `planned_sessions.csv`: Coach-created training sessions
-- `links.csv`: Manual matches between sessions and activities
-- `activities_metrics.csv`: Computed per-activity metrics
-- `planned_metrics.csv`: Computed per-session estimates
-- `weekly_metrics.csv`: Weekly aggregates (planned/actual)
-- `daily_metrics.csv`: Daily aggregates with rolling windows
-- `athletes.csv`, `settings.csv`, `thresholds.csv`, `goals.csv`, `templates.csv`, etc.
-
-**Timeseries**: `data/timeseries/{activityId}.csv` — sampled HR, pace, elevation, etc.
+- **Embedded DuckDB** (`data/running_manager.duckdb`): 15 ACID relational tables (`activities`, `planned_sessions`, `links`, `activities_metrics`, `daily_metrics`, `weekly_metrics`, `athlete`, `settings`, `thresholds`, `tokens`, `templates`, `session_templates`, `races`, `race_pacing_link`, `planned_metrics`), `module_settings`, `_meta_versions`, and incremental delta tables.
+- **Sorted Parquet ZSTD** (`data/parquet/`): 5 columnar datasets sorted by `activityId` (`timeseries`, `metrics_ts`, `laps`, `hr_zones`, `speed_profil`) with PyArrow predicate pushdown (-71.8 % disk vs CSV, 121x faster feed, 103x faster full cache rebuild).
+- **CSV Compatibility**: automatic read-only migration from legacy CSVs + portable dot-decimal CSV export in Settings (excluding `tokens`).
 
 ### Key Invariants
 
-- **CSV Decimals**: Always use `.` (period) as decimal separator; never locale-specific commas
-- **Locale Display**: Use `utils/formatting.py` for UI display only; storage keeps raw decimals
-- **File Locking**: All CSV reads/writes use `portalocker` for safe concurrent access
-- **Secrets**: Never hardcode; load via `.env`; encrypt sensitive tokens with Fernet
+- **Module Isolation**: `core/` NEVER imports `modules.*` (enforced by AST test in `tests/test_architecture_and_parity.py`)
+- **CSV Decimals**: Always use `.` (period) as decimal separator in portable CSV exports; never locale-specific commas
+- **Locale Display**: Use `utils/formatting.py` for fr-FR UI display only; storage keeps raw numeric types
+- **Secrets**: Never hardcode or log raw secrets; encrypt Strava & Garmin tokens with Fernet (`ENCRYPTION_KEY`)
 
 ## 🤝 Contributing
 

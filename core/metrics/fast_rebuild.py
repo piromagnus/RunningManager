@@ -1,16 +1,19 @@
 """Copyright (C) 2025 Pierre Marrec
 SPDX-License-Identifier: GPL-3.0-or-later
 
-High-throughput single-pass, multi-core cache rebuild & metrics pipeline
+Portable, maintainable single-pass multi-core cache rebuild & metrics pipeline
 for DuckDB + Parquet ZSTD storage.
 
-Architecture:
-1. Batch-read all timeseries in ONE DuckDB Parquet scan (CSV fallback).
-2. LPT-scheduled single-pass per-activity compute over a preloaded forkserver
-   ProcessPool (compact NumPy IPC, single-threaded BLAS/OMP per worker).
-3. Recompute activities_metrics, daily_metrics, weekly_metrics once.
+Design (Linux / macOS / Windows, Python 3.12–3.14+ safe):
+1. Uses `forkserver` (POSIX) / `spawn` (Windows) — never `os.fork()` in a
+   multi-threaded Streamlit/DuckDB process (zero deadlock risk, zero warnings).
+2. Single unified worker path: each worker reads only its assigned `activityId`
+   chunk from `timeseries.parquet` via PyArrow predicate pushdown (zero 150 MB
+   input pickling), runs one vectorized pass, and writes local ZSTD-1 shards.
+3. Adaptive worker budget bounded by CPU cores and available RAM so modest
+   laptops (4 cores / 8 GB RAM) stay responsive without swapping.
 4. O(N) sliding 90-day 0.1-bpm HR histogram sweep + parallel 1D weighted EM.
-5. Atomic batch ZSTD Parquet writes via DuckDB COPY.
+5. Row-order-preserving atomic Parquet merge (`ORDER BY activityId, _row_seq`).
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import concurrent.futures
 import datetime as dt
 import multiprocessing
 import os
+import sys
 import tempfile
 import time
 from collections import deque
@@ -36,11 +40,15 @@ from services.hr_zones_service import (
     HrZonesService,
     _fit_1d_gmm_weighted,
     _hr_to_hist,
+    _Weighted1DGMM,
 )
 from services.speed_profile.persistence import compute_activity_bundle
 from services.timeseries_service import TimeseriesService
 from utils.config import Config
 from utils.constants import PROFILE_WINDOW_SIZES
+
+_GmmParams = Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[int, int]]
+_GmmTaskResult = Tuple[int, str, Optional[Dict[str, object]], Optional[_GmmParams]]
 
 
 def _init_worker_single_thread() -> None:
@@ -55,13 +63,39 @@ def _init_worker_single_thread() -> None:
         pass
 
 
+def _available_ram_gb() -> Optional[float]:
+    """Best-effort available RAM in GB (Linux /proc/meminfo) to protect small laptops."""
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.exists():
+        return None
+    try:
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                kb = int(line.split()[1])
+                return kb / (1024.0 * 1024.0)
+    except Exception:
+        return None
+    return None
+
+
+def _choose_worker_count(num_items: int, max_workers: Optional[int] = None) -> int:
+    """Choose a portable, RAM-safe worker count (sequential on tiny batches or <= 2 cores)."""
+    n_cpus = os.cpu_count() or 1
+    if max_workers is not None:
+        return max(1, min(int(max_workers), n_cpus, num_items))
+    if num_items < 8 or n_cpus <= 2:
+        return 1
+    cpu_budget = min(max(1, n_cpus - 1), 8)
+    avail_gb = _available_ram_gb()
+    if avail_gb is not None:
+        # ~0.75 GB headroom per Python/Pandas worker keeps 8 GB laptops swap-free
+        ram_budget = max(1, int(avail_gb // 0.75))
+        cpu_budget = min(cpu_budget, ram_budget)
+    return max(1, min(cpu_budget, num_items // 4))
+
+
 def _df_to_col_dict(df: pd.DataFrame) -> Dict[str, np.ndarray]:
-    """Serialize a DataFrame as a lightweight dict of NumPy arrays for fast IPC."""
     return {col: df[col].to_numpy() for col in df.columns}
-
-
-def _col_dict_to_df(cols: Dict[str, np.ndarray]) -> pd.DataFrame:
-    return pd.DataFrame(cols, copy=False)
 
 
 def _concat_col_dicts(
@@ -94,6 +128,58 @@ def _concat_col_dicts(
     for c in all_cols:
         out[c] = np.concatenate(col_chunks[c])
     return pd.DataFrame(out, copy=False)
+
+
+def _concat_col_dicts_arrow(
+    items: List[Tuple[str, Dict[str, np.ndarray]]],
+    *,
+    include_row_seq: bool = False,
+) -> Any:
+    """Zero-DataFrame concatenation directly into a PyArrow Table for fast ZSTD Parquet write."""
+    import pyarrow as pa
+
+    if not items:
+        return None
+    all_cols: List[str] = []
+    seen: set[str] = set()
+    for _, d in items:
+        for c in d:
+            if c not in seen:
+                seen.add(c)
+                all_cols.append(c)
+
+    aid_arrays: List[pa.Array] = []
+    seq_chunks: List[np.ndarray] = []
+    col_chunks: Dict[str, List[np.ndarray]] = {c: [] for c in all_cols}
+    for aid, d in items:
+        n = len(next(iter(d.values())))
+        aid_arrays.append(pa.array(np.repeat(aid, n), type=pa.string()))
+        if include_row_seq:
+            seq_chunks.append(np.arange(n, dtype=np.int32))
+        for c in all_cols:
+            arr = d.get(c)
+            if arr is None:
+                col_chunks[c].append(np.full(n, np.nan, dtype=np.float64))
+            else:
+                col_chunks[c].append(arr)
+
+    names = ["activityId", *(["_row_seq"] if include_row_seq else []), *all_cols]
+    arrays: List[Any] = [pa.chunked_array(aid_arrays)]
+    if include_row_seq:
+        arrays.append(pa.array(np.concatenate(seq_chunks)))
+    for c in all_cols:
+        arrays.append(pa.array(np.concatenate(col_chunks[c])))
+    return pa.Table.from_arrays(arrays, names=names)
+
+
+def _compute_descent_m_fast(ts_df: pd.DataFrame) -> float:
+    """Fast NumPy descent (m) matching MetricsComputationService._activity_descent_m."""
+    if "elevationM" not in ts_df.columns or len(ts_df) < 2:
+        return 0.0
+    elev = pd.to_numeric(ts_df["elevationM"], errors="coerce").ffill().to_numpy(dtype=np.float64)
+    diffs = np.diff(elev)
+    neg = diffs[diffs < 0.0]
+    return float(-neg.sum()) if neg.size > 0 else 0.0
 
 
 def _prepare_hr_zone_arrays(
@@ -165,38 +251,81 @@ def _prepare_hr_zone_arrays(
     }
 
 
-# Fork Copy-On-Write shared read-only map: eliminates ~150 MB input pickling over IPC!
-_FORK_TS_MAP: Dict[str, Dict[str, np.ndarray]] = {}
-_FORK_HR_ARRAYS: Dict[str, Dict[str, np.ndarray]] = {}
+def _load_chunk_timeseries(
+    aids: Sequence[str],
+    parquet_path: Optional[str],
+    legacy_csv_dir: Optional[str],
+) -> Dict[str, pd.DataFrame]:
+    """Load only `aids` directly from Parquet (PyArrow predicate pushdown) with CSV fallback."""
+    wanted = set(aids)
+    out: Dict[str, pd.DataFrame] = {}
+
+    if parquet_path and Path(parquet_path).exists():
+        import pyarrow.compute as pc
+        import pyarrow.parquet as pq
+
+        tbl = pq.read_table(parquet_path, filters=[("activityId", "in", list(wanted))])
+        if tbl.num_rows > 0 and "activityId" in tbl.column_names:
+            cols = [c for c in tbl.column_names if c != "activityId"]
+            col_np = {c: tbl.column(c).to_numpy(zero_copy_only=False) for c in cols}
+            aid_col = tbl.column("activityId").combine_chunks()
+            ree = pc.run_end_encode(aid_col)
+            run_ends = ree.run_ends.to_numpy()
+            run_vals = ree.values.to_pylist()
+
+            spans_by_aid: Dict[str, List[Tuple[int, int]]] = {}
+            start = 0
+            for end, val in zip(run_ends, run_vals):
+                end_i = int(end)
+                aid_s = str(val)
+                if aid_s in wanted:
+                    spans_by_aid.setdefault(aid_s, []).append((start, end_i))
+                start = end_i
+
+            for aid_s, spans in spans_by_aid.items():
+                if len(spans) == 1:
+                    s, e = spans[0]
+                    out[aid_s] = pd.DataFrame({c: col_np[c][s:e] for c in cols}, copy=False)
+                else:
+                    out[aid_s] = pd.DataFrame(
+                        {c: np.concatenate([col_np[c][s:e] for s, e in spans]) for c in cols},
+                        copy=False,
+                    )
+
+    if legacy_csv_dir:
+        csv_root = Path(legacy_csv_dir)
+        if csv_root.exists():
+            for aid in wanted:
+                if aid in out:
+                    continue
+                p = csv_root / f"{aid}.csv"
+                if p.exists():
+                    try:
+                        df = pd.read_csv(p)
+                        if not df.empty:
+                            out[aid] = df
+                    except Exception:
+                        pass
+    return out
 
 
-def _compute_descent_m_fast(ts_cols: Dict[str, np.ndarray]) -> float:
-    """Fast NumPy descent (m) matching MetricsComputationService._activity_descent_m."""
-    raw = ts_cols.get("elevationM")
-    if raw is None or len(raw) < 2:
-        return 0.0
-    elev = pd.to_numeric(pd.Series(raw), errors="coerce").ffill().to_numpy(dtype=np.float64)
-    diffs = np.diff(elev)
-    neg = diffs[diffs < 0.0]
-    return float(-neg.sum()) if neg.size > 0 else 0.0
-
-
-def _worker_process_chunk_cow(
-    args: Tuple[int, List[str], int, List[int], str],
+def _worker_process_shard(
+    args: Tuple[int, List[str], Optional[str], Optional[str], int, List[int], str],
 ) -> Dict[str, Any]:
-    """Zero-IPC-payload fork worker: reads from COW memory & writes ZSTD Parquet shards locally."""
+    """Unified portable worker: reads its chunk from Parquet, computes single-pass, writes shards."""
     import pyarrow.parquet as pq
 
-    chunk_idx, aids, n_clusters, window_sizes, shard_dir = args
+    chunk_idx, aids, parquet_path, legacy_csv_dir, n_clusters, window_sizes, shard_dir = args
+    ts_by_id = _load_chunk_timeseries(aids, parquet_path, legacy_csv_dir)
+
     mts_items: List[Tuple[str, Dict[str, np.ndarray]]] = []
     sp_items: List[Tuple[str, Dict[str, np.ndarray]]] = []
     meta_rows: List[Dict[str, Any]] = []
 
     for aid in aids:
-        ts_cols = _FORK_TS_MAP.get(aid)
-        if ts_cols is None:
+        ts_df = ts_by_id.get(aid)
+        if ts_df is None or ts_df.empty:
             continue
-        ts_df = _col_dict_to_df(ts_cols)
         bundle = compute_activity_bundle(ts_df, n_clusters=n_clusters, window_sizes=window_sizes)
         mts_df = bundle.get("metrics_ts_df")
         sp_df = bundle.get("speed_profile_df")
@@ -209,7 +338,7 @@ def _worker_process_chunk_cow(
             {
                 "activity_id": aid,
                 "hr_speed_shift": bundle.get("hr_speed_shift", 0),
-                "descent_m": _compute_descent_m_fast(ts_cols),
+                "descent_m": _compute_descent_m_fast(ts_df),
                 "hr_arrays": hr_arrays,
             }
         )
@@ -232,83 +361,6 @@ def _worker_process_chunk_cow(
         "sp_shard": sp_shard_path,
         "meta": meta_rows,
     }
-
-
-def _merge_parquet_shards(
-    store: DuckDBStore,
-    dataset: str,
-    shard_paths: List[str],
-    *,
-    replace_all: bool,
-) -> Optional[Path]:
-    """Merge worker-written Parquet shards into the final ZSTD Parquet via DuckDB C++ COPY."""
-    if not shard_paths:
-        return None
-    delta_tbl = store._delta_table_name(dataset)
-    pq_file = store.parquet_path(dataset)
-    tmp_pq = store.parquet_dir / f".{dataset}.merge.tmp.parquet"
-
-    with store._cursor() as cur:
-        if not replace_all and pq_file.exists():
-            cur.execute(
-                """
-                COPY (
-                    SELECT * EXCLUDE (_row_seq) FROM (
-                        SELECT *, 0 AS _row_seq FROM read_parquet(?)
-                        WHERE activityId NOT IN (
-                            SELECT DISTINCT activityId FROM read_parquet(?, union_by_name=true)
-                        )
-                        UNION ALL BY NAME
-                        SELECT * FROM read_parquet(?, union_by_name=true)
-                    )
-                    ORDER BY activityId, _row_seq
-                ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 16384)
-                """,
-                [str(pq_file), shard_paths, shard_paths, str(tmp_pq)],
-            )
-        else:
-            cur.execute(
-                """
-                COPY (
-                    SELECT * EXCLUDE (_row_seq) FROM (
-                        SELECT * FROM read_parquet(?, union_by_name=true)
-                        ORDER BY activityId, _row_seq
-                    )
-                ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 16384)
-                """,
-                [shard_paths, str(tmp_pq)],
-            )
-        os.replace(tmp_pq, pq_file)
-        if store.table_exists(delta_tbl):
-            cur.execute(f'DROP TABLE IF EXISTS "{delta_tbl}"')
-        store._invalidate_schema_cache()
-        store.bump_version(dataset)
-    return pq_file
-
-
-def _worker_process_chunk(
-    args: Tuple[List[Tuple[str, Dict[str, np.ndarray]]], int, List[int]],
-) -> List[Dict[str, Any]]:
-    """ProcessPool worker (spawn/sequential fallback): receives ts arrays directly."""
-    items, n_clusters, window_sizes = args
-    results: List[Dict[str, Any]] = []
-    for aid, ts_cols in items:
-        ts_df = _col_dict_to_df(ts_cols)
-        bundle = compute_activity_bundle(ts_df, n_clusters=n_clusters, window_sizes=window_sizes)
-        mts_df = bundle.get("metrics_ts_df")
-        sp_df = bundle.get("speed_profile_df")
-        hr_arrays = _prepare_hr_zone_arrays(ts_df, mts_df)
-        results.append(
-            {
-                "activity_id": aid,
-                "metrics_ts_cols": _df_to_col_dict(mts_df) if (mts_df is not None and not mts_df.empty) else None,
-                "speed_profile_cols": _df_to_col_dict(sp_df) if (sp_df is not None and not sp_df.empty) else None,
-                "hr_speed_shift": bundle.get("hr_speed_shift", 0),
-                "descent_m": _compute_descent_m_fast(ts_cols),
-                "hr_arrays": hr_arrays,
-            }
-        )
-    return results
 
 
 def _build_zone_summary_numpy(
@@ -379,52 +431,6 @@ def _build_zone_summary_numpy(
     }
 
 
-def _concat_col_dicts_arrow(
-    items: List[Tuple[str, Dict[str, np.ndarray]]],
-    *,
-    include_row_seq: bool = False,
-) -> Any:
-    """Zero-DataFrame concatenation directly into a PyArrow Table for instant ZSTD Parquet write."""
-    import pyarrow as pa
-
-    if not items:
-        return None
-    all_cols: List[str] = []
-    seen: set[str] = set()
-    for _, d in items:
-        for c in d:
-            if c not in seen:
-                seen.add(c)
-                all_cols.append(c)
-
-    aid_arrays: List[pa.Array] = []
-    seq_chunks: List[np.ndarray] = []
-    col_chunks: Dict[str, List[np.ndarray]] = {c: [] for c in all_cols}
-    for aid, d in items:
-        n = len(next(iter(d.values())))
-        aid_arrays.append(pa.array(np.repeat(aid, n), type=pa.string()))
-        if include_row_seq:
-            seq_chunks.append(np.arange(n, dtype=np.int32))
-        for c in all_cols:
-            arr = d.get(c)
-            if arr is None:
-                col_chunks[c].append(np.full(n, np.nan, dtype=np.float64))
-            else:
-                col_chunks[c].append(arr)
-
-    names = ["activityId", *(["_row_seq"] if include_row_seq else []), *all_cols]
-    arrays: List[Any] = [pa.chunked_array(aid_arrays)]
-    if include_row_seq:
-        arrays.append(pa.array(np.concatenate(seq_chunks)))
-    for c in all_cols:
-        arrays.append(pa.array(np.concatenate(col_chunks[c])))
-    return pa.Table.from_arrays(arrays, names=names)
-
-
-_GmmParams = Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[int, int]]
-_GmmTaskResult = Tuple[int, str, Optional[Dict[str, object]], Optional[_GmmParams]]
-
-
 def _worker_fit_gmm_only_chunk(
     args: Tuple[List[Tuple[int, str, str, np.ndarray]], int],
 ) -> List[_GmmTaskResult]:
@@ -468,99 +474,122 @@ def _worker_fit_gmm_only_chunk(
     return out
 
 
-def _load_timeseries_col_map(
+def _merge_parquet_shards(
     store: DuckDBStore,
-    config: Config,
-    activity_ids: Sequence[str],
-) -> Dict[str, Dict[str, np.ndarray]]:
-    """Load all requested activity timeseries in ~100 ms via PyArrow Parquet + run_end_encode."""
-    wanted_set = {str(aid) for aid in activity_ids if str(aid)}
-    if not wanted_set:
-        return {}
-    ts_map: Dict[str, Dict[str, np.ndarray]] = {}
+    dataset: str,
+    shard_paths: List[str],
+    *,
+    replace_all: bool,
+) -> Optional[Path]:
+    """Merge worker-written Parquet shards while preserving exact per-activity row order."""
+    if not shard_paths:
+        return None
+    delta_tbl = store._delta_table_name(dataset)
+    pq_file = store.parquet_path(dataset)
+    tmp_pq = store.parquet_dir / f".{dataset}.merge.tmp.parquet"
 
-    # 1. Check DuckDB delta table first (if recent writes haven't been compacted yet)
-    delta_tbl = store._delta_table_name("timeseries")
-    if store.table_exists(delta_tbl):
-        delta_df = store.read_table(delta_tbl)
-        if not delta_df.empty and "activityId" in delta_df.columns:
-            for aid, grp in delta_df.groupby("activityId", sort=False):
-                aid_s = str(aid)
-                if aid_s in wanted_set:
-                    ts_map[aid_s] = _df_to_col_dict(grp.drop(columns=["activityId"]).reset_index(drop=True))
-
-    # 2. Ultra-fast zero-sort PyArrow read_parquet + run_end_encode (~100 ms for 1.2M rows!)
-    pq_file = store.parquet_path("timeseries")
-    remaining = wanted_set - set(ts_map.keys())
-    if remaining and pq_file.exists():
-        import pyarrow.compute as pc
-        import pyarrow.parquet as pq
-
-        tbl = pq.read_table(pq_file)
-        if tbl.num_rows > 0 and "activityId" in tbl.column_names:
-            cols = [c for c in tbl.column_names if c != "activityId"]
-            col_np = {c: tbl.column(c).to_numpy(zero_copy_only=False) for c in cols}
-            aid_col = tbl.column("activityId").combine_chunks()
-            ree = pc.run_end_encode(aid_col)
-            run_ends = ree.run_ends.to_numpy()
-            run_vals = ree.values.to_pylist()
-
-            # Group runs (single pass; handles both sorted & multi-run Parquet cleanly)
-            spans_by_aid: Dict[str, List[Tuple[int, int]]] = {}
-            start = 0
-            for end, val in zip(run_ends, run_vals):
-                end_i = int(end)
-                aid_s = str(val)
-                if aid_s in remaining:
-                    spans_by_aid.setdefault(aid_s, []).append((start, end_i))
-                start = end_i
-
-            for aid_s, spans in spans_by_aid.items():
-                if len(spans) == 1:
-                    s, e = spans[0]
-                    ts_map[aid_s] = {c: col_np[c][s:e] for c in cols}
-                else:
-                    ts_map[aid_s] = {
-                        c: np.concatenate([col_np[c][s:e] for s, e in spans]) for c in cols
-                    }
-
-    # 3. Fallback for any activity only present as legacy CSV
-    ts_dir = config.timeseries_dir
-    if ts_dir.exists():
-        for aid in wanted_set:
-            if aid in ts_map:
-                continue
-            p = ts_dir / f"{aid}.csv"
-            if p.exists():
-                try:
-                    df = pd.read_csv(p)
-                    if not df.empty:
-                        ts_map[aid] = _df_to_col_dict(df)
-                except Exception:
-                    pass
-    return ts_map
+    with store._cursor() as cur:
+        if not replace_all and pq_file.exists():
+            cur.execute(
+                """
+                COPY (
+                    SELECT * EXCLUDE (_row_seq) FROM (
+                        SELECT *, 0 AS _row_seq FROM read_parquet(?)
+                        WHERE activityId NOT IN (
+                            SELECT DISTINCT activityId FROM read_parquet(?, union_by_name=true)
+                        )
+                        UNION ALL BY NAME
+                        SELECT * FROM read_parquet(?, union_by_name=true)
+                    )
+                    ORDER BY activityId, _row_seq
+                ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 16384)
+                """,
+                [str(pq_file), shard_paths, shard_paths, str(tmp_pq)],
+            )
+        else:
+            cur.execute(
+                """
+                COPY (
+                    SELECT * EXCLUDE (_row_seq) FROM (
+                        SELECT * FROM read_parquet(?, union_by_name=true)
+                        ORDER BY activityId, _row_seq
+                    )
+                ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 16384)
+                """,
+                [shard_paths, str(tmp_pq)],
+            )
+        os.replace(tmp_pq, pq_file)
+        if store.table_exists(delta_tbl):
+            cur.execute(f'DROP TABLE IF EXISTS "{delta_tbl}"')
+        store._invalidate_schema_cache()
+        store.bump_version(dataset)
+    return pq_file
 
 
-def _create_pool(workers: int) -> tuple[Optional[concurrent.futures.ProcessPoolExecutor], bool]:
-    """Create a fast multi-core ProcessPool. Returns (pool, is_fork_cow)."""
-    if workers <= 1:
-        return None, False
+def _can_spawn_safely() -> bool:
+    """Return True when __main__ is safely importable by forkserver/spawn child processes."""
+    main_mod = sys.modules.get("__main__")
+    main_file = getattr(main_mod, "__file__", None)
+    if main_file is None:
+        return True  # `python -c` / interactive
+    return main_file != "<stdin>" and Path(main_file).exists()
+
+
+def _create_portable_pool(workers: int) -> Optional[concurrent.futures.ProcessPoolExecutor]:
+    """Create a thread-safe `forkserver` (POSIX) or `spawn` (Windows) ProcessPool."""
+    if workers <= 1 or not _can_spawn_safely():
+        return None
     methods = multiprocessing.get_all_start_methods()
-    start_method = "fork" if "fork" in methods else ("forkserver" if "forkserver" in methods else "spawn")
+    start_method = "forkserver" if "forkserver" in methods else "spawn"
     try:
         mp_ctx = multiprocessing.get_context(start_method)
         if start_method == "forkserver":
             mp_ctx.set_forkserver_preload(
-                ["numpy", "pandas", "sklearn.cluster", "core.metrics.fast_rebuild"]
+                ["numpy", "pandas", "pyarrow.parquet", "sklearn.cluster", "core.metrics.fast_rebuild"]
             )
-        pool = concurrent.futures.ProcessPoolExecutor(
+        return concurrent.futures.ProcessPoolExecutor(
             max_workers=workers,
             mp_context=mp_ctx,
             initializer=_init_worker_single_thread,
         )
-        return pool, (start_method == "fork")
     except Exception:
-        return None, False
+        return None
+
+
+def _discover_available_timeseries_ids(
+    store: DuckDBStore,
+    config: Config,
+    target_ids: Sequence[str],
+) -> Tuple[List[str], Optional[str]]:
+    """Return target activity IDs that have timeseries (ordered by size desc) and Parquet path."""
+    # Ensure any pending DuckDB delta rows are compacted into timeseries.parquet once
+    if store.table_exists(store._delta_table_name("timeseries")):
+        store.compact_dataset_to_parquet("timeseries")
+
+    target_set = set(target_ids)
+    counts: Dict[str, int] = {}
+    pq_file = store.parquet_path("timeseries")
+    pq_path_str: Optional[str] = str(pq_file) if pq_file.exists() else None
+
+    if pq_path_str is not None:
+        df_cnt = store.query_df(
+            "SELECT activityId, COUNT(*) AS n FROM read_parquet(?) GROUP BY activityId",
+            [pq_path_str],
+        )
+        for row in df_cnt.itertuples(index=False):
+            aid_s = str(row.activityId)
+            if aid_s in target_set:
+                counts[aid_s] = int(row.n)
+
+    ts_dir = config.timeseries_dir
+    if ts_dir.exists():
+        for aid in target_set:
+            if aid not in counts and (ts_dir / f"{aid}.csv").exists():
+                counts[aid] = 1000
+
+    # Sort descending by point count (LPT scheduling balances heavy ultra-trails across workers)
+    ordered = sorted(counts.keys(), key=lambda a: counts[a], reverse=True)
+    return ordered, pq_path_str
 
 
 def rebuild_cache_parallel(
@@ -572,7 +601,7 @@ def rebuild_cache_parallel(
     max_workers: Optional[int] = None,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
-    """Single-pass multi-core cache & metrics recomputation over DuckDB + Parquet ZSTD."""
+    """Portable single-pass multi-core cache & metrics recomputation over DuckDB + Parquet ZSTD."""
     from services.metrics_service import MetricsComputationService
 
     timings: Dict[str, float] = {}
@@ -593,111 +622,77 @@ def rebuild_cache_parallel(
     if not target_ids:
         return {"activities": 0, "timings_ms": timings}
 
-    # 1. Batch-load all timeseries in ONE DuckDB Parquet scan (O(N) contiguous slicing)
+    # 1. Discover available timeseries IDs & sizes (fast DuckDB Parquet metadata/group scan)
     t0 = time.perf_counter()
-    ts_map = _load_timeseries_col_map(store, config, target_ids)
-    timings["load_timeseries_ms"] = (time.perf_counter() - t0) * 1000.0
+    aids_ordered, pq_path_str = _discover_available_timeseries_ids(store, config, target_ids)
+    legacy_csv_dir = str(config.timeseries_dir) if config.timeseries_dir.exists() else None
+    timings["discover_timeseries_ms"] = (time.perf_counter() - t0) * 1000.0
 
-    # 2. LPT-scheduled single-pass per-activity compute across CPU cores
+    # 2. LPT-scheduled single-pass per-activity compute over forkserver/spawn pool
     t0 = time.perf_counter()
-    items: List[Tuple[str, Dict[str, np.ndarray]]] = [(aid, ts_map[aid]) for aid in target_ids if aid in ts_map]
-    items.sort(key=lambda kv: len(next(iter(kv[1].values()))), reverse=True)
+    workers = _choose_worker_count(len(aids_ordered), max_workers=max_workers)
+    pool = _create_portable_pool(workers)
 
-    n_cpus = os.cpu_count() or 4
-    workers = max_workers or min(n_cpus, 24, max(1, len(items) // 4))
-
-    # Populate fork COW global BEFORE creating the fork pool -> zero input pickling!
-    global _FORK_TS_MAP
-    _FORK_TS_MAP = ts_map
-    pool, is_fork_cow = _create_pool(workers) if len(items) >= 8 else (None, False)
-
-    mts_items: List[Tuple[str, Dict[str, np.ndarray]]] = []
-    sp_items: List[Tuple[str, Dict[str, np.ndarray]]] = []
     mts_shards: List[str] = []
     sp_shards: List[str] = []
     hr_arrays_by_id: Dict[str, Dict[str, np.ndarray]] = {}
     hr_shift_by_id: Dict[str, int] = {}
     descent_by_id: Dict[str, float] = {}
-    shard_tmpdir: Optional[tempfile.TemporaryDirectory[str]] = None
+    shard_tmpdir = tempfile.TemporaryDirectory(prefix="rm_shards_")
 
     try:
-        if items:
-            done = 0
-            total_items = len(items)
+        if aids_ordered:
+            total_items = len(aids_ordered)
+            n_chunks = 1 if pool is None else min(total_items, workers * 2)
+            shard_tasks = [
+                (
+                    i,
+                    aids_ordered[i::n_chunks],
+                    pq_path_str,
+                    legacy_csv_dir,
+                    config.n_cluster,
+                    PROFILE_WINDOW_SIZES,
+                    shard_tmpdir.name,
+                )
+                for i in range(n_chunks)
+            ]
+
             if pool is None:
-                processed_chunks = [_worker_process_chunk((items, config.n_cluster, PROFILE_WINDOW_SIZES))]
-                for chunk_res in processed_chunks:
-                    for item in chunk_res:
-                        aid = item["activity_id"]
-                        done += 1
-                        if progress_callback:
-                            progress_callback(done, total_items, aid)
-                        if item["metrics_ts_cols"] is not None:
-                            mts_items.append((aid, item["metrics_ts_cols"]))
-                        if item["speed_profile_cols"] is not None:
-                            sp_items.append((aid, item["speed_profile_cols"]))
-                        hr_shift_by_id[aid] = int(item["hr_speed_shift"] or 0)
-                        descent_by_id[aid] = float(item.get("descent_m") or 0.0)
-                        if item["hr_arrays"] is not None:
-                            hr_arrays_by_id[aid] = item["hr_arrays"]
-            elif is_fork_cow:
-                shard_tmpdir = tempfile.TemporaryDirectory(prefix="rm_shards_")
-                aids_sorted = [aid for aid, _ in items]
-                n_chunks = min(len(aids_sorted), workers * 2)
-                cow_chunks = [
-                    (i, aids_sorted[i::n_chunks], config.n_cluster, PROFILE_WINDOW_SIZES, shard_tmpdir.name)
-                    for i in range(n_chunks)
-                ]
-                for res_shard in pool.map(_worker_process_chunk_cow, cow_chunks):
-                    if res_shard["mts_shard"]:
-                        mts_shards.append(res_shard["mts_shard"])
-                    if res_shard["sp_shard"]:
-                        sp_shards.append(res_shard["sp_shard"])
-                    for item in res_shard["meta"]:
-                        aid = item["activity_id"]
-                        done += 1
-                        if progress_callback:
-                            progress_callback(done, total_items, aid)
-                        hr_shift_by_id[aid] = int(item["hr_speed_shift"] or 0)
-                        descent_by_id[aid] = float(item.get("descent_m") or 0.0)
-                        if item["hr_arrays"] is not None:
-                            hr_arrays_by_id[aid] = item["hr_arrays"]
+                shard_results = [_worker_process_shard(t) for t in shard_tasks]
             else:
-                n_chunks = min(len(items), workers * 2)
-                chunks = [
-                    (items[i::n_chunks], config.n_cluster, PROFILE_WINDOW_SIZES)
-                    for i in range(n_chunks)
-                ]
-                for chunk_res in pool.map(_worker_process_chunk, chunks):
-                    for item in chunk_res:
-                        aid = item["activity_id"]
-                        done += 1
-                        if progress_callback:
-                            progress_callback(done, total_items, aid)
-                        if item["metrics_ts_cols"] is not None:
-                            mts_items.append((aid, item["metrics_ts_cols"]))
-                        if item["speed_profile_cols"] is not None:
-                            sp_items.append((aid, item["speed_profile_cols"]))
-                        hr_shift_by_id[aid] = int(item["hr_speed_shift"] or 0)
-                        descent_by_id[aid] = float(item.get("descent_m") or 0.0)
-                        if item["hr_arrays"] is not None:
-                            hr_arrays_by_id[aid] = item["hr_arrays"]
+                try:
+                    shard_results = list(pool.map(_worker_process_shard, shard_tasks))
+                except Exception:
+                    # Graceful fallback to sequential if host environment restricts process spawning
+                    pool.shutdown(wait=False)
+                    pool = None
+                    shard_results = [_worker_process_shard(t) for t in shard_tasks]
+
+            done = 0
+            for res_shard in shard_results:
+                if res_shard["mts_shard"]:
+                    mts_shards.append(res_shard["mts_shard"])
+                if res_shard["sp_shard"]:
+                    sp_shards.append(res_shard["sp_shard"])
+                for item in res_shard["meta"]:
+                    aid = item["activity_id"]
+                    done += 1
+                    if progress_callback:
+                        progress_callback(done, total_items, aid)
+                    hr_shift_by_id[aid] = int(item["hr_speed_shift"] or 0)
+                    descent_by_id[aid] = float(item.get("descent_m") or 0.0)
+                    if item["hr_arrays"] is not None:
+                        hr_arrays_by_id[aid] = item["hr_arrays"]
 
         timings["parallel_single_pass_ms"] = (time.perf_counter() - t0) * 1000.0
 
-        # 3. Atomic merge of worker Parquet shards (C++ DuckDB) or direct PyArrow write
+        # 3. Atomic merge of worker Parquet shards (preserving exact per-activity row order)
         t0 = time.perf_counter()
         replace_full = activity_ids is None and athlete_id is None
         if mts_shards:
             _merge_parquet_shards(store, "metrics_ts", mts_shards, replace_all=replace_full)
-        elif mts_items:
-            payload_mts = _concat_col_dicts_arrow(mts_items) if replace_full else _concat_col_dicts(mts_items)
-            store.write_activity_dataset_batch("metrics_ts", payload_mts, replace_all=replace_full)
         if sp_shards:
             _merge_parquet_shards(store, "speed_profil", sp_shards, replace_all=replace_full)
-        elif sp_items:
-            payload_sp = _concat_col_dicts_arrow(sp_items) if replace_full else _concat_col_dicts(sp_items)
-            store.write_activity_dataset_batch("speed_profil", payload_sp, replace_all=replace_full)
         timings["write_metrics_speed_parquet_ms"] = (time.perf_counter() - t0) * 1000.0
 
         # 4. Core activity metrics (DistEq, TRIMP, category) + daily/weekly aggregates
@@ -706,7 +701,7 @@ def rebuild_cache_parallel(
         msvc._precomputed_descent_m = descent_by_id
         target_athletes = sorted(target_df["athleteId"].dropna().astype(str).unique().tolist())
         hr_profiles = msvc._load_hr_profiles()
-        existing_all_metrics = msvc.activity_metrics.list()
+        existing_all_metrics = store.read_csv(msvc.activity_metrics.file_name)
 
         if activity_ids is None:
             act_frames: List[pd.DataFrame] = []
@@ -752,7 +747,8 @@ def rebuild_cache_parallel(
                     else:
                         kept = existing_all_metrics[~existing_all_metrics["activityId"].astype(str).isin(id_set)]
                         merged = pd.concat([kept, am], ignore_index=True)
-                    merged = merged[msvc.activity_metrics.headers]
+                    extra_cols = [c for c in merged.columns if c not in msvc.activity_metrics.headers]
+                    merged = merged[[*msvc.activity_metrics.headers, *extra_cols]]
                     store.write_csv(msvc.activity_metrics.file_name, merged)
                     existing_all_metrics = merged
                 actual_m = msvc.activity_metrics.list(athleteId=ath)
@@ -774,7 +770,7 @@ def rebuild_cache_parallel(
                 msvc._persist_frame(msvc.daily_repo, [dy], {ath}, replace_all=False)
         timings["core_and_aggregates_ms"] = (time.perf_counter() - t0) * 1000.0
 
-        # 5. O(N) sliding 90-day HR histogram sweep + zero-array-IPC parallel 1D weighted EM
+        # 5. O(N) sliding 90-day HR histogram sweep + parallel 1D weighted EM
         t0 = time.perf_counter()
         zone_count, window_days = msvc._zone_params()
         hr_svc = HrZonesService(
@@ -843,8 +839,6 @@ def rebuild_cache_parallel(
                 task_chunks = [(gmm_tasks[i::n_g], zone_count) for i in range(n_g)]
                 gmm_chunks = list(pool.map(_worker_fit_gmm_only_chunk, task_chunks))
 
-            from services.hr_zones_service import _Weighted1DGMM
-
             for chunk_out in gmm_chunks:
                 for row_idx, aid, payload, params in chunk_out:
                     if payload is not None:
@@ -876,16 +870,15 @@ def rebuild_cache_parallel(
             store.write_activity_dataset_batch("hr_zones", payload_z, replace_all=replace_full)
         timings["hr_zones_parallel_ms"] = (time.perf_counter() - t0) * 1000.0
     finally:
-        _FORK_TS_MAP = {}
-        if shard_tmpdir is not None:
-            shard_tmpdir.cleanup()
+        shard_tmpdir.cleanup()
         if pool is not None:
             pool.shutdown(wait=True)
 
     timings["total_ms"] = (time.perf_counter() - t_total_start) * 1000.0
     return {
         "activities": len(target_ids),
-        "with_timeseries": len(items),
+        "with_timeseries": len(aids_ordered),
         "hr_zones_computed": len(zone_items),
+        "workers_used": workers if pool is not None else 1,
         "timings_ms": timings,
     }
