@@ -42,6 +42,9 @@ def render_analytics_page(api: Any) -> None:
         start_d = c1.date_input("Début", value=default_start, key="ana_start")
         end_d = c2.date_input("Fin", value=default_end, key="ana_end")
         granularity = c3.radio("Agrégation", ["Semaine", "Jour"], horizontal=True, key="ana_gran")
+        api.telemetry.track_value_change(
+            "ana_gran", granularity, feature="analytics.granularity_change", module_id="analytics"
+        )
 
         if start_d > end_d:
             st.warning("La date de début doit être antérieure à la date de fin.")

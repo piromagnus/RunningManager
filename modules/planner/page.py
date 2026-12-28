@@ -43,6 +43,7 @@ def render_planner_page(api: Any) -> None:
     week_anchor = st.session_state.get("planner_week_start") or iso_week_start(dt.date.today())
     nav1, nav2, nav3, nav4 = st.columns([1, 2, 1, 1.4])
     if nav1.button("← Semaine préc.", use_container_width=True):
+        api.telemetry.track("planner.week_nav", "prev", module_id="planner", athlete_id=athlete_id)
         st.session_state["planner_week_start"] = week_anchor - dt.timedelta(days=7)
         st.rerun()
     week_end = iso_week_end(week_anchor)
@@ -52,9 +53,11 @@ def render_planner_page(api: Any) -> None:
         unsafe_allow_html=True,
     )
     if nav3.button("Semaine suiv. →", use_container_width=True):
+        api.telemetry.track("planner.week_nav", "next", module_id="planner", athlete_id=athlete_id)
         st.session_state["planner_week_start"] = week_anchor + dt.timedelta(days=7)
         st.rerun()
     if nav4.button("Créer un modèle", use_container_width=True):
+        api.telemetry.track("planner.week_nav", "open_creator", category="navigation", module_id="planner")
         st.switch_page(st.session_state["_page_map"]["session_creator"])
 
     # Week calendar view
@@ -142,16 +145,25 @@ def render_planner_page(api: Any) -> None:
                 sessions_repo.create(payload)
             metrics_svc.recompute_planned_incremental(athlete_id, s_date)
             api.events.publish(PlannedSessionChanged(athlete_id=athlete_id, affected_date=s_date))
+            api.telemetry.track(
+                "planner.save_session",
+                "update" if existing else "create",
+                module_id="planner",
+                athlete_id=athlete_id,
+                metadata={"type": s_type, "date": s_date.isoformat()},
+            )
             st.session_state.pop("planner_edit_sid", None)
             st.success("Séance enregistrée.")
             st.rerun()
         if existing and b_del.button("🗑️ Supprimer", use_container_width=True):
             sessions_repo.delete(str(edit_sid))
             metrics_svc.recompute_planned_incremental(athlete_id, s_date)
+            api.telemetry.track("planner.delete_session", "delete", module_id="planner", athlete_id=athlete_id)
             st.session_state.pop("planner_edit_sid", None)
             st.success("Séance supprimée.")
             st.rerun()
         if existing and b_cancel.button("Annuler l'édition", use_container_width=True):
+            api.telemetry.track("planner.cancel_edit", "click", module_id="planner", athlete_id=athlete_id)
             st.session_state.pop("planner_edit_sid", None)
             st.rerun()
 
@@ -164,6 +176,9 @@ def render_planner_page(api: Any) -> None:
                 if st.button("Insérer à cette date"):
                     session_templates.apply_to_calendar(tpl_map[pick], athlete_id, s_date)
                     metrics_svc.recompute_planned_incremental(athlete_id, s_date)
+                    api.telemetry.track(
+                        "planner.insert_template", "apply", module_id="planner", athlete_id=athlete_id
+                    )
                     st.success("Modèle appliqué.")
                     st.rerun()
 
@@ -173,6 +188,9 @@ def render_planner_page(api: Any) -> None:
         if t2.button("Sauvegarder cette semaine", use_container_width=True):
             if tpl_name.strip():
                 week_templates.save_week_template(athlete_id, week_records, week_anchor, tpl_name.strip())
+                api.telemetry.track(
+                    "planner.save_week_template", "save", module_id="planner", athlete_id=athlete_id
+                )
                 st.success(f"Modèle « {tpl_name.strip()} » sauvegardé.")
                 st.rerun()
         wt_rows = week_templates.list(athlete_id)
@@ -182,6 +200,9 @@ def render_planner_page(api: Any) -> None:
             if st.button("Appliquer à cette semaine"):
                 week_templates.apply_week_template(athlete_id, choices[chosen_wt], week_anchor, sessions_repo)
                 metrics_svc.recompute_planned_incremental(athlete_id, week_anchor)
+                api.telemetry.track(
+                    "planner.apply_week_template", "apply", module_id="planner", athlete_id=athlete_id
+                )
                 st.success("Modèle de semaine appliqué.")
                 st.rerun()
         else:

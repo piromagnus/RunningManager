@@ -17,14 +17,17 @@ from services.strava_service import StravaApiError, StravaService
 from utils.coercion import coerce_int
 
 
-def _handle_oauth_callback(strava_svc: StravaService, athlete_id: str) -> None:
+def _handle_oauth_callback(api: Any, strava_svc: StravaService, athlete_id: str) -> None:
     """Exchange OAuth `?code=...` returned by Strava redirect if present."""
     code = st.query_params.get("code")
     if not code:
         return
     try:
-        with st.spinner("Finalisation de la connexion Strava..."):
-            strava_svc.exchange_code(athlete_id, str(code))
+        with api.telemetry.measure(
+            "strava.oauth_callback", "connect", module_id="integrations_strava", athlete_id=athlete_id
+        ):
+            with st.spinner("Finalisation de la connexion Strava..."):
+                strava_svc.exchange_code(athlete_id, str(code))
         st.query_params.clear()
         st.success("Compte Strava connecté avec succès.")
     except StravaApiError as exc:
@@ -56,7 +59,7 @@ def render_strava_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
         st.info(f"Variables `.env` manquantes pour l'API Strava : {', '.join(missing)}.")
     else:
         strava_svc = StravaService(storage=api.store, config=cfg)
-        _handle_oauth_callback(strava_svc, athlete_id)
+        _handle_oauth_callback(api, strava_svc, athlete_id)
 
         tokens = TokensRepo(api.store).list(athleteId=athlete_id)
         connected = (
@@ -79,10 +82,19 @@ def render_strava_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
                 use_container_width=True,
             ):
                 try:
-                    with st.spinner("Synchronisation Strava..."):
-                        imported = strava_svc.sync_last_n_days(athlete_id, days)
-                    stats = strava_svc.last_sync_stats or {}
-                    dups = int(stats.get("duplicates_skipped", 0))
+                    with api.telemetry.measure(
+                        "strava.sync",
+                        "sync",
+                        module_id="integrations_strava",
+                        athlete_id=athlete_id,
+                        metadata={"days": int(days)},
+                    ) as meta:
+                        with st.spinner("Synchronisation Strava..."):
+                            imported = strava_svc.sync_last_n_days(athlete_id, days)
+                        stats = strava_svc.last_sync_stats or {}
+                        dups = int(stats.get("duplicates_skipped", 0))
+                        meta["imported"] = len(imported)
+                        meta["duplicates_skipped"] = dups
                     if imported:
                         api.events.publish(
                             ActivitiesImported(
@@ -108,14 +120,24 @@ def render_strava_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
                 use_container_width=True,
             ):
                 try:
-                    with st.spinner("Reconstruction depuis le cache..."):
-                        rebuilt = strava_svc.rebuild_from_cache(athlete_id)
+                    with api.telemetry.measure(
+                        "strava.rebuild_cache",
+                        "rebuild",
+                        module_id="integrations_strava",
+                        athlete_id=athlete_id,
+                    ) as meta:
+                        with st.spinner("Reconstruction depuis le cache..."):
+                            rebuilt = strava_svc.rebuild_from_cache(athlete_id)
+                        meta["rebuilt"] = len(rebuilt)
                     st.success(f"{len(rebuilt)} activité(s) reconstruite(s) depuis le cache.")
                     st.cache_data.clear()
                 except Exception as exc:
                     st.error(f"Reconstruction cache Strava impossible : {exc}")
             if c3.button("Déconnecter", key="mod_strava_disconnect", use_container_width=True):
                 strava_svc.disconnect(athlete_id)
+                api.telemetry.track(
+                    "strava.disconnect", "disconnect", module_id="integrations_strava", athlete_id=athlete_id
+                )
                 st.toast("Session Strava déconnectée.")
                 st.rerun()
 
@@ -126,18 +148,26 @@ def render_strava_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
     if st.button("Importer l'archive Strava", key="mod_strava_imp", disabled=archive_file is None):
         try:
             svc = StravaArchiveService(storage=api.store, config=api.config)
-            with st.status("Import de l'archive Strava...", expanded=True) as status:
-                bar = st.progress(0.0)
-                txt = st.empty()
+            with api.telemetry.measure(
+                "strava.import_archive",
+                "import",
+                module_id="integrations_strava",
+                athlete_id=athlete_id,
+            ) as meta:
+                with st.status("Import de l'archive Strava...", expanded=True) as status:
+                    bar = st.progress(0.0)
+                    txt = st.empty()
 
-                def _cb(cur: int, tot: int, name: str) -> None:
-                    if tot > 0:
-                        bar.progress(cur / tot)
-                        txt.text(f"{cur}/{tot} — {name}")
+                    def _cb(cur: int, tot: int, name: str) -> None:
+                        if tot > 0:
+                            bar.progress(cur / tot)
+                            txt.text(f"{cur}/{tot} — {name}")
 
-                res = svc.import_strava_archive(archive_file.getvalue(), athlete_id, progress_callback=_cb)
-                bar.progress(1.0)
-                status.update(label="Import Strava terminé", state="complete")
+                    res = svc.import_strava_archive(archive_file.getvalue(), athlete_id, progress_callback=_cb)
+                    bar.progress(1.0)
+                    status.update(label="Import Strava terminé", state="complete")
+                meta["imported"] = int(res.get("imported", 0))
+                meta["merged"] = int(res.get("merged", 0))
             touched = res.get("touched_ids") or []
             if touched:
                 api.events.publish(

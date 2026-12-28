@@ -8,10 +8,12 @@ persistence (passwords are never stored), disconnect, and incremental sync.
 
 from __future__ import annotations
 
+import concurrent.futures
 import datetime as dt
 import json
 import logging
 import math
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -31,6 +33,7 @@ from utils.crypto import decrypt_text, encrypt_text, get_fernet
 LOGGER = logging.getLogger(__name__)
 GARMIN_PROVIDER = "garmin"
 PAGE_SIZE = 100
+DEFAULT_SYNC_WORKERS = 6
 VALID_GARMIN_DOMAINS = frozenset({"garmin.com", "garmin.cn"})
 
 
@@ -223,33 +226,164 @@ class GarminImportService:
             return True
         return False
 
-    def sync_last_n_days(self, athlete_id: str, days: int, mfa_code: str | None = None) -> list[str]:
-        """Fetch new activities from Garmin and recompute RunningManager metrics."""
+    @staticmethod
+    def _summary_needs_activity_fetch(summary: dict[str, Any]) -> bool:
+        """True only when list summary lacks key fields (saves 1 HTTP call/activity on rich lists)."""
+        has_name = bool(summary.get("activityName") or summary.get("name"))
+        has_dist = summary.get("distance") is not None or summary.get("distanceInMeters") is not None
+        has_dur = summary.get("duration") is not None or summary.get("elapsed_time") is not None
+        has_desc_key = "description" in summary
+        return not (has_name and has_dist and has_dur and has_desc_key)
+
+    def _build_timeseries_df(
+        self,
+        details: dict[str, Any],
+        start_time: Any,
+    ) -> pd.DataFrame:
+        descriptors = details.get("metricDescriptors")
+        detail_metrics = details.get("activityDetailMetrics")
+        if not isinstance(descriptors, list) or not isinstance(detail_metrics, list):
+            return pd.DataFrame()
+
+        metric_indexes = {
+            str(descriptor.get("key")): index
+            for index, descriptor in enumerate(descriptors)
+            if isinstance(descriptor, dict) and descriptor.get("key")
+        }
+        timestamp_index = metric_indexes.get("directTimestamp")
+        if timestamp_index is None:
+            return pd.DataFrame()
+
+        base_time = self._parse_datetime(start_time)
+        rows: list[dict[str, Any]] = []
+        for sample in detail_metrics:
+            if not isinstance(sample, dict) or not isinstance(sample.get("metrics"), list):
+                continue
+            values = sample["metrics"]
+            if timestamp_index >= len(values):
+                continue
+            timestamp = self._sample_datetime(values[timestamp_index], base_time)
+            if timestamp is None:
+                continue
+
+            speed = self._metric_value(values, metric_indexes, "directSpeed")
+            rows.append(
+                {
+                    "timestamp": timestamp.isoformat(),
+                    "hr": self._metric_value(values, metric_indexes, "directHeartRate"),
+                    "paceKmh": speed * 3.6 if speed is not None else None,
+                    "elevationM": self._metric_value(values, metric_indexes, "directElevation"),
+                    "cadence": self._first_metric_value(
+                        values,
+                        metric_indexes,
+                        "directRunCadence",
+                        "directCadence",
+                    ),
+                    "lat": self._metric_value(values, metric_indexes, "directLatitude"),
+                    "lon": self._metric_value(values, metric_indexes, "directLongitude"),
+                }
+            )
+        return pd.DataFrame(rows) if rows else pd.DataFrame()
+
+    def _persist_timeseries_batch(self, ts_by_id: dict[str, pd.DataFrame]) -> None:
+        if not ts_by_id:
+            return
+        if len(ts_by_id) > 1 and hasattr(self.storage, "write_activity_dataset_batch"):
+            frames: list[pd.DataFrame] = []
+            for aid, df in ts_by_id.items():
+                tagged = df.copy()
+                tagged.insert(0, "activityId", str(aid))
+                frames.append(tagged)
+            combined = pd.concat(frames, ignore_index=True)
+            self.storage.write_activity_dataset_batch("timeseries", combined, replace_all=False)
+            return
+        for aid, df in ts_by_id.items():
+            if hasattr(self.storage, "write_activity_dataset"):
+                self.storage.write_activity_dataset("timeseries", aid, df)
+            else:
+                path = self.config.timeseries_dir / f"{aid}.csv"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                df.to_csv(path, index=False)
+
+    def _batch_persist_activities(
+        self,
+        new_rows: list[dict[str, Any]],
+        row_updates: dict[str, dict[str, Any]],
+    ) -> None:
+        """Persist all new rows and duplicate updates in one single table write."""
+        if not new_rows and not row_updates:
+            return
+        existing_df = self.activities.list()
+        if existing_df.empty:
+            out_df = pd.DataFrame(new_rows, columns=self.activities.headers)
+        else:
+            working = existing_df.copy()
+            for col in self.activities.headers:
+                if col not in working.columns:
+                    working[col] = ""
+            if row_updates:
+                id_series = working["activityId"].astype(str)
+                for aid, upd in row_updates.items():
+                    mask = id_series == str(aid)
+                    if mask.any():
+                        idx = working.index[mask][0]
+                        for k, v in upd.items():
+                            if k not in working.columns:
+                                working[k] = ""
+                            if not pd.api.types.is_object_dtype(working[k].dtype) and isinstance(v, str):
+                                working[k] = working[k].astype("object")
+                            working.at[idx, k] = v
+            if new_rows:
+                add_df = pd.DataFrame(new_rows, columns=self.activities.headers)
+                out_df = pd.concat([working, add_df], ignore_index=True)
+            else:
+                out_df = working
+        extra_cols = [c for c in out_df.columns if c not in self.activities.headers]
+        out_df = out_df[[*self.activities.headers, *extra_cols]]
+        self.storage.write_csv(self.activities.file_name, out_df)
+
+    def sync_last_n_days(
+        self,
+        athlete_id: str,
+        days: int,
+        mfa_code: str | None = None,
+        *,
+        max_workers: int = DEFAULT_SYNC_WORKERS,
+        progress_callback: Callable[[int, int, str, str], None] | None = None,
+    ) -> list[str]:
+        """Fetch new activities from Garmin (concurrently) and batch-persist + recompute metrics."""
         if not athlete_id.strip():
             raise ValueError("athlete_id must not be empty")
         if days <= 0:
             raise ValueError("days must be positive")
 
+        def _report(done: int, total: int, stage: str, detail: str = "") -> None:
+            if progress_callback is not None:
+                try:
+                    progress_callback(done, total, stage, detail)
+                except Exception:
+                    pass
+
+        t_start = time.perf_counter()
+        timings_ms: dict[str, float] = {}
+
+        _report(0, 1, "auth", "Connexion à Garmin Connect...")
+        t0 = time.perf_counter()
         client = self._authenticated_client(mfa_code)
+        timings_ms["auth_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
         cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
-        existing_ids = self._existing_activity_ids()
-        match_index = ActivityMatchIndex(self.activities.list(athleteId=athlete_id))
-        metadata_svc = ActivityMetadataService(self.storage)
-        imported_ids: list[str] = []
-        merged_ids: list[str] = []
-        duplicate_ids: list[str] = []
-        remote_proposal_ids: list[str] = []
-        imported_with_timeseries: list[str] = []
+        t0 = time.perf_counter()
+        _report(0, 1, "list", "Récupération de la liste des activités Garmin...")
+        summaries: list[dict[str, Any]] = []
         invalid_date_count = 0
         offset = 0
-
         while True:
             page = client.get_activities(start=offset, limit=PAGE_SIZE)
             if not isinstance(page, list):
                 raise RuntimeError("Garmin Connect returned an invalid activity list")
             if not page:
                 break
-
             reached_cutoff = False
             for summary in page:
                 started_at = self._activity_datetime(summary)
@@ -260,119 +394,256 @@ class GarminImportService:
                 if started_at < cutoff:
                     reached_cutoff = True
                     continue
-
-                activity_id = self._activity_id(summary)
-                if not activity_id:
-                    continue
-
-                summary_norm = self._normalize_activity(summary)
-                if activity_id in existing_ids:
-                    existing_row = self.activities.get(activity_id) or {}
-                    raw_detail = self._load_raw_activity(activity_id)
-                    if metadata_svc.reconcile_remote_metadata(
-                        activity_id,
-                        remote_name=str(summary_norm.get("name") or ""),
-                        remote_description=str(summary_norm.get("description") or ""),
-                        source=GARMIN_PROVIDER,
-                        current_row=existing_row,
-                        raw_detail=raw_detail,
-                    ):
-                        remote_proposal_ids.append(activity_id)
-                    continue
-
-                # Cross-provider duplicate guard (e.g., workout already imported from Strava)
-                summary_row = self._map_activity_row(
-                    summary_norm,
-                    athlete_id,
-                    False,
-                    self.config.data_dir / "raw" / GARMIN_PROVIDER / f"{activity_id}.json",
-                )
-                dup_id = match_index.find_duplicate(
-                    summary_row,
-                    extra_start_times=(summary_norm.get("start_date"), summary_norm.get("start_date_local")),
-                )
-                if dup_id is not None and dup_id != activity_id:
-                    duplicate_ids.append(activity_id)
-                    existing_row = self.activities.get(dup_id) or {}
-                    if metadata_svc.reconcile_remote_metadata(
-                        dup_id,
-                        remote_name=str(summary_norm.get("name") or ""),
-                        remote_description=str(summary_norm.get("description") or ""),
-                        source=GARMIN_PROVIDER,
-                        current_row=existing_row,
-                    ):
-                        remote_proposal_ids.append(dup_id)
-                    updates = merge_activity_row_updates(existing_row, summary_row)
-                    updates.pop("source", None)
-                    updates.pop("rawJsonPath", None)
-                    updates.pop("name", None)
-                    updates.pop("description", None)
-                    if not self._timeseries_exists(dup_id):
-                        try:
-                            provider_details = client.get_activity_details(activity_id)
-                            if isinstance(provider_details, dict) and self._save_timeseries(
-                                dup_id, provider_details, summary_norm.get("start_date")
-                            ):
-                                updates["hasTimeseries"] = True
-                                imported_with_timeseries.append(dup_id)
-                        except Exception:
-                            LOGGER.warning("Could not enrich missing timeseries for duplicate %s", dup_id)
-                    if updates:
-                        self.activities.update(dup_id, updates)
-                        merged_ids.append(dup_id)
-                    continue
-
-                provider_activity = client.get_activity(activity_id)
-                if not isinstance(provider_activity, dict):
-                    raise RuntimeError(f"Garmin returned invalid activity data for {activity_id}")
-                activity_summary = {**summary, **provider_activity}
-                provider_details = client.get_activity_details(activity_id)
-                if not isinstance(provider_details, dict):
-                    raise RuntimeError(f"Garmin returned invalid timeseries data for {activity_id}")
-
-                normalized = self._normalize_activity(activity_summary)
-                raw_path = self._save_raw_activity(activity_id, normalized, provider_details)
-                has_timeseries = self._save_timeseries(
-                    activity_id,
-                    provider_details,
-                    normalized.get("start_date"),
-                )
-                new_row = self._map_activity_row(
-                    normalized,
-                    athlete_id,
-                    has_timeseries,
-                    raw_path,
-                )
-                self.activities.create(new_row)
-                metadata_svc.record_remote_baseline(
-                    activity_id,
-                    remote_name=str(normalized.get("name") or ""),
-                    remote_description=str(normalized.get("description") or ""),
-                    source=GARMIN_PROVIDER,
-                )
-                existing_ids.add(activity_id)
-                match_index.add(new_row)
-                imported_ids.append(activity_id)
-                if has_timeseries:
-                    imported_with_timeseries.append(activity_id)
-
+                summaries.append(summary)
             offset += len(page)
             if len(page) < PAGE_SIZE or reached_cutoff:
                 break
+        timings_ms["list_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
 
+        # Phase 2: Fast in-memory classification (1 DB read total instead of O(N^2))
+        t0 = time.perf_counter()
+        all_acts_df = self.activities.list()
+        existing_rows_by_id: dict[str, dict[str, Any]] = {}
+        if not all_acts_df.empty and "activityId" in all_acts_df.columns:
+            for _, r in all_acts_df.iterrows():
+                aid_str = str(r.get("activityId") or "")
+                if aid_str:
+                    existing_rows_by_id[aid_str] = dict(r)
+        athlete_acts_df = (
+            all_acts_df[all_acts_df["athleteId"].astype(str) == str(athlete_id)]
+            if not all_acts_df.empty and "athleteId" in all_acts_df.columns
+            else pd.DataFrame()
+        )
+        existing_ids = set(existing_rows_by_id.keys())
+        match_index = ActivityMatchIndex(athlete_acts_df)
+        metadata_svc = ActivityMetadataService(self.storage)
+        state_map = metadata_svc.load_state_map()
+
+        state_updates: dict[str, dict[str, Any]] = {}
+        remote_proposal_ids: list[str] = []
+        duplicate_ids: list[str] = []
+        dup_row_updates: dict[str, dict[str, Any]] = {}
+        dup_ts_jobs: list[tuple[str, str, Any]] = []  # (dup_id, garmin_aid, start_date)
+        new_jobs: list[tuple[str, dict[str, Any]]] = []
+        seen_new_ids: set[str] = set()
+
+        for summary in summaries:
+            activity_id = self._activity_id(summary)
+            if not activity_id or activity_id in seen_new_ids:
+                continue
+            summary_norm = self._normalize_activity(summary)
+
+            if activity_id in existing_ids:
+                existing_row = existing_rows_by_id[activity_id]
+                cur_state = state_map.get(activity_id)
+                raw_detail = self._load_raw_activity(activity_id) if cur_state is None else None
+                proposed, new_state = metadata_svc.compute_remote_reconciliation(
+                    remote_name=str(summary_norm.get("name") or ""),
+                    remote_description=str(summary_norm.get("description") or ""),
+                    source=GARMIN_PROVIDER,
+                    current_row=existing_row,
+                    existing_state=cur_state,
+                    raw_detail=raw_detail,
+                )
+                if new_state is not None:
+                    state_updates[activity_id] = new_state
+                    state_map[activity_id] = new_state
+                if proposed:
+                    remote_proposal_ids.append(activity_id)
+                continue
+
+            summary_row = self._map_activity_row(
+                summary_norm,
+                athlete_id,
+                False,
+                self.config.data_dir / "raw" / GARMIN_PROVIDER / f"{activity_id}.json",
+            )
+            dup_id = match_index.find_duplicate(
+                summary_row,
+                extra_start_times=(summary_norm.get("start_date"), summary_norm.get("start_date_local")),
+            )
+            if dup_id is not None and dup_id != activity_id:
+                duplicate_ids.append(activity_id)
+                existing_row = existing_rows_by_id.get(dup_id) or {}
+                cur_state = state_map.get(dup_id)
+                proposed, new_state = metadata_svc.compute_remote_reconciliation(
+                    remote_name=str(summary_norm.get("name") or ""),
+                    remote_description=str(summary_norm.get("description") or ""),
+                    source=GARMIN_PROVIDER,
+                    current_row=existing_row,
+                    existing_state=cur_state,
+                )
+                if new_state is not None:
+                    state_updates[dup_id] = new_state
+                    state_map[dup_id] = new_state
+                if proposed:
+                    remote_proposal_ids.append(dup_id)
+                updates = merge_activity_row_updates(existing_row, summary_row)
+                for protected in ("source", "rawJsonPath", "name", "description"):
+                    updates.pop(protected, None)
+                if updates:
+                    dup_row_updates.setdefault(dup_id, {}).update(updates)
+                if not self._timeseries_exists(dup_id):
+                    dup_ts_jobs.append((dup_id, activity_id, summary_norm.get("start_date")))
+                continue
+
+            seen_new_ids.add(activity_id)
+            match_index.add(summary_row)
+            new_jobs.append((activity_id, summary))
+        timings_ms["classify_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        # Phase 3: Concurrent bounded HTTP fetches (5-6x faster than sequential)
+        t0 = time.perf_counter()
+        total_fetches = len(new_jobs) + len(dup_ts_jobs)
+        fetched_new: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        fetched_dup_details: dict[str, tuple[dict[str, Any], Any]] = {}
+        skipped_get_activity = 0
+
+        def _fetch_one_new(item: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any], dict[str, Any], bool]:
+            aid, summ = item
+            skipped = False
+            if self._summary_needs_activity_fetch(summ):
+                provider_act = client.get_activity(aid)
+                if not isinstance(provider_act, dict):
+                    raise RuntimeError(f"Garmin returned invalid activity data for {aid}")
+                merged_summary = {**summ, **provider_act}
+            else:
+                merged_summary = dict(summ)
+                skipped = True
+            provider_details = client.get_activity_details(aid)
+            if not isinstance(provider_details, dict):
+                raise RuntimeError(f"Garmin returned invalid timeseries data for {aid}")
+            return aid, merged_summary, provider_details, skipped
+
+        def _fetch_one_dup(item: tuple[str, str, Any]) -> tuple[str, dict[str, Any] | None, Any]:
+            dup_id, garmin_aid, start_dt = item
+            try:
+                details = client.get_activity_details(garmin_aid)
+                return dup_id, (details if isinstance(details, dict) else None), start_dt
+            except Exception:
+                LOGGER.warning("Could not enrich missing timeseries for duplicate %s", dup_id)
+                return dup_id, None, start_dt
+
+        workers = max(1, min(int(max_workers), total_fetches)) if total_fetches > 0 else 1
+        completed_fetches = 0
+        if total_fetches > 0:
+            _report(0, total_fetches, "fetch", f"Téléchargement de {total_fetches} activité(s)...")
+            if workers == 1:
+                for item in new_jobs:
+                    aid, merged_s, details, skipped = _fetch_one_new(item)
+                    fetched_new[aid] = (merged_s, details)
+                    if skipped:
+                        skipped_get_activity += 1
+                    completed_fetches += 1
+                    _report(completed_fetches, total_fetches, "fetch", str(merged_s.get("activityName") or aid))
+                for ditem in dup_ts_jobs:
+                    dup_id, details, start_dt = _fetch_one_dup(ditem)
+                    if details is not None:
+                        fetched_dup_details[dup_id] = (details, start_dt)
+                    completed_fetches += 1
+                    _report(completed_fetches, total_fetches, "fetch", f"Enrichissement {dup_id}")
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    fut_new = {pool.submit(_fetch_one_new, it): it[0] for it in new_jobs}
+                    fut_dup = {pool.submit(_fetch_one_dup, it): it[0] for it in dup_ts_jobs}
+                    all_futs = [*fut_new.keys(), *fut_dup.keys()]
+                    for fut in concurrent.futures.as_completed(all_futs):
+                        if fut in fut_new:
+                            aid, merged_s, details, skipped = fut.result()
+                            fetched_new[aid] = (merged_s, details)
+                            if skipped:
+                                skipped_get_activity += 1
+                            lbl = str(merged_s.get("activityName") or aid)
+                        else:
+                            dup_id, details, start_dt = fut.result()
+                            if details is not None:
+                                fetched_dup_details[dup_id] = (details, start_dt)
+                            lbl = f"Enrichissement {dup_id}"
+                        completed_fetches += 1
+                        _report(completed_fetches, total_fetches, "fetch", lbl)
+        timings_ms["fetch_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        # Phase 4: Single-batch persistence (raw JSONs + 1 Parquet/DuckDB timeseries batch + 1 activities write)
+        t0 = time.perf_counter()
+        _report(0, 1, "persist", "Sauvegarde dans DuckDB / Parquet...")
+        imported_ids: list[str] = []
+        imported_with_timeseries: list[str] = []
+        new_rows: list[dict[str, Any]] = []
+        ts_batch: dict[str, pd.DataFrame] = {}
+
+        for activity_id, _ in new_jobs:
+            merged_summary, provider_details = fetched_new[activity_id]
+            normalized = self._normalize_activity(merged_summary)
+            raw_path = self._save_raw_activity(activity_id, normalized, provider_details)
+            ts_df = self._build_timeseries_df(provider_details, normalized.get("start_date"))
+            has_timeseries = not ts_df.empty
+            if has_timeseries:
+                ts_batch[activity_id] = ts_df
+                imported_with_timeseries.append(activity_id)
+            new_row = self._map_activity_row(normalized, athlete_id, has_timeseries, raw_path)
+            new_rows.append(new_row)
+            state_updates[activity_id] = {
+                "localNameEdited": False,
+                "localDescriptionEdited": False,
+                "lastRemoteName": str(normalized.get("name") or "").strip(),
+                "lastRemoteDescription": str(normalized.get("description") or "").strip(),
+                "pendingRemoteName": "",
+                "pendingRemoteDescription": "",
+                "pendingSource": "",
+            }
+            imported_ids.append(activity_id)
+
+        for dup_id, (details, start_dt) in fetched_dup_details.items():
+            ts_df = self._build_timeseries_df(details, start_dt)
+            if not ts_df.empty:
+                ts_batch[dup_id] = ts_df
+                dup_row_updates.setdefault(dup_id, {})["hasTimeseries"] = True
+                imported_with_timeseries.append(dup_id)
+
+        self._persist_timeseries_batch(ts_batch)
+        self._batch_persist_activities(new_rows, dup_row_updates)
+        metadata_svc.save_state_updates(state_updates)
+        merged_ids = list(dup_row_updates.keys())
+        timings_ms["persist_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        # Phase 5: Fast metrics recomputation (parallel cache rebuild for bulk imports on DuckDBStore)
+        t0 = time.perf_counter()
         touched_ids = list(dict.fromkeys([*imported_ids, *merged_ids]))
         if touched_ids:
-            MetricsComputationService(self.storage, config=self.config).recompute_for_activities(touched_ids)
+            _report(0, 1, "metrics", f"Calcul des métriques ({len(touched_ids)} activité(s))...")
+            metrics_svc = MetricsComputationService(self.storage, config=self.config)
+            use_parallel_bulk = len(touched_ids) > 5 and hasattr(self.storage, "write_activity_dataset_batch")
+            metrics_svc.recompute_for_activities(touched_ids, skip_hr_zones=use_parallel_bulk)
+            if use_parallel_bulk:
+                try:
+                    from core.metrics.fast_rebuild import rebuild_cache_parallel
+
+                    rebuild_cache_parallel(
+                        self.storage,  # type: ignore[arg-type]
+                        self.config,
+                        athlete_id=athlete_id,
+                        activity_ids=touched_ids,
+                    )
+                except Exception:
+                    LOGGER.warning("Parallel bulk cache rebuild failed; falling back to HR zones backfill")
+                    metrics_svc._ensure_hr_zones(sorted(touched_ids))
+        timings_ms["metrics_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        timings_ms["total_ms"] = round((time.perf_counter() - t_start) * 1000.0, 1)
+        _report(1, 1, "done", "Synchronisation terminée")
 
         unique_proposals = list(dict.fromkeys(remote_proposal_ids))
         self.last_sync_stats = {
             "days": days,
+            "summaries_scanned": len(summaries),
             "downloaded_count": len(imported_ids),
             "merged_count": len(merged_ids),
             "duplicates_skipped": len(duplicate_ids),
             "remote_proposals_count": len(unique_proposals),
             "timeseries_count": len(imported_with_timeseries),
             "invalid_date_count": invalid_date_count,
+            "skipped_get_activity": skipped_get_activity,
+            "workers_used": workers,
+            "timings_ms": timings_ms,
             "downloaded_ids": imported_ids,
             "merged_ids": merged_ids,
             "duplicate_ids": duplicate_ids,

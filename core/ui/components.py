@@ -7,11 +7,30 @@ Reusable UI primitives and Slot rendering helpers shared across all modules.
 from __future__ import annotations
 
 import html
+import re
+import time
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import streamlit as st
 
 from core.modules.contract import SlotContribution
+
+
+def _telemetry() -> Optional[Any]:
+    api = st.session_state.get("core_api")
+    return getattr(api, "telemetry", None) if api is not None else None
+
+
+def _base_tab_meta(slot_name: str, title: str) -> Tuple[str, str]:
+    """Return (slug, module_id) for host base tabs in render_slot_tabs."""
+    if slot_name == "activity.detail.tabs":
+        return "overview", "activities"
+    if slot_name == "dashboard.tabs":
+        return "load", "dashboard"
+    host = slot_name.split(".", 1)[0]
+    mod = "activities" if host == "activity" else host
+    slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_") or "main"
+    return slug, mod
 
 
 def render_kpi_row(items: Sequence[Tuple[str, str, Optional[str]]]) -> None:
@@ -35,6 +54,9 @@ def render_back_button(label: str, page_id: str, *, key: Optional[str] = None) -
     if target is None:
         return
     if st.button(f"← {label}", key=key or f"back_to_{page_id}"):
+        tel = _telemetry()
+        if tel is not None:
+            tel.track("nav.back", "click", category="navigation", metadata={"to": page_id})
         st.switch_page(target)
 
 
@@ -80,6 +102,14 @@ def render_mobile_nav(current_page_id: str) -> None:
             label_visibility="collapsed",
         )
         if chosen and chosen != parent_id and chosen in page_map:
+            tel = _telemetry()
+            if tel is not None:
+                tel.track(
+                    "nav.mobile",
+                    "switch",
+                    category="navigation",
+                    metadata={"from": current_page_id, "to": chosen},
+                )
             st.switch_page(page_map[chosen])
 
 
@@ -122,7 +152,12 @@ def select_athlete(api: Any, *, key: str = "global_athlete_id") -> Optional[str]
 
     chosen_label = st.selectbox("Athlète", labels, index=default_idx, key=key)
     chosen_id = options[chosen_label]
+    prev_id = st.session_state.get("selected_athlete_id")
     st.session_state["selected_athlete_id"] = chosen_id
+    if prev_id and prev_id != chosen_id:
+        tel = _telemetry()
+        if tel is not None:
+            tel.track("athlete.select", "change", athlete_id=chosen_id, metadata={"prev_id": str(prev_id)})
     return chosen_id
 
 
@@ -134,16 +169,31 @@ def render_slot_tabs(
 ) -> None:
     """Render lazy host + module slot tabs (only the active tab executes & mounts charts)."""
     contributions: list[SlotContribution] = api.registry.slots_for(slot_name)
-    entries: list[Tuple[str, Any]] = [(title, fn) for title, fn in base_tabs] + [
-        (c.title, (lambda _c=c: _c.render(api, context))) for c in contributions
+    entries: list[Tuple[str, Any, str, str]] = [
+        (title, fn, *_base_tab_meta(slot_name, title)) for title, fn in base_tabs
+    ] + [
+        (
+            c.title,
+            (lambda _c=c: _c.render(api, context)),
+            c.module_id or re.sub(r"[^a-z0-9]+", "_", c.title.lower()).strip("_") or "slot",
+            c.module_id or "core",
+        )
+        for c in contributions
     ]
     if not entries:
         return
     if len(entries) == 1:
-        entries[0][1]()
+        title, fn, slug, mod_id = entries[0]
+        t0 = time.perf_counter()
+        fn()
+        tel = getattr(api, "telemetry", None)
+        if tel is not None:
+            tel.track_tab_view(
+                slot_name, slug, module_id=mod_id, tab_label=title, duration_ms=(time.perf_counter() - t0) * 1000.0
+            )
         return
 
-    labels = [title for title, _ in entries]
+    labels = [title for title, _, _, _ in entries]
     tab_key = f"_lazy_tab_{slot_name.replace('.', '_')}"
     selected = st.segmented_control(
         "Section",
@@ -154,9 +204,19 @@ def render_slot_tabs(
         label_visibility="collapsed",
     )
     active_label = selected if selected in labels else labels[0]
-    for title, render_fn in entries:
+    for title, render_fn, slug, mod_id in entries:
         if title == active_label:
+            t0 = time.perf_counter()
             render_fn()
+            tel = getattr(api, "telemetry", None)
+            if tel is not None:
+                tel.track_tab_view(
+                    slot_name,
+                    slug,
+                    module_id=mod_id,
+                    tab_label=title,
+                    duration_ms=(time.perf_counter() - t0) * 1000.0,
+                )
             break
 
 

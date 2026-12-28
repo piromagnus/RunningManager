@@ -35,6 +35,13 @@ def render_replan_action_slot(api: Any, ctx: Dict[str, Any]) -> None:
         use_container_width=True,
         help="Charge la trace GPS, l'altitude et les allures réelles dans Race Pacing.",
     ):
+        api.telemetry.track(
+            "race_pacing.replan_activity",
+            "click",
+            category="navigation",
+            module_id="race_pacing",
+            metadata={"activity_id": activity_id},
+        )
         st.session_state["race_pacing_replan_request"] = {
             "activity_id": activity_id,
             "activity_name": getattr(detail, "title", None) or f"Activité {activity_id}",
@@ -58,6 +65,12 @@ def render_pacing_comparison_tab_slot(api: Any, ctx: Dict[str, Any]) -> None:
         chosen = st.selectbox("Associer un plan de course", list(opts.keys()), key=f"rp_lk_{activity_id}")
         if st.button("🔗 Lier ce pacing", key=f"rp_lk_btn_{activity_id}"):
             pacer_svc.link_race_to_activity(activity_id, opts[chosen])
+            api.telemetry.track(
+                "race_pacing.link_pacing",
+                "link",
+                module_id="race_pacing",
+                metadata={"activity_id": activity_id, "race_id": opts[chosen]},
+            )
             st.success("Plan de course lié.")
             st.rerun()
         return
@@ -66,6 +79,12 @@ def render_pacing_comparison_tab_slot(api: Any, ctx: Dict[str, Any]) -> None:
     c1.caption(f"Plan de course lié : `{linked_race_id}`")
     if c2.button("Délier", key=f"rp_unlk_{activity_id}"):
         pacer_svc.unlink_race_from_activity(activity_id)
+        api.telemetry.track(
+            "race_pacing.unlink_pacing",
+            "unlink",
+            module_id="race_pacing",
+            metadata={"activity_id": activity_id},
+        )
         st.rerun()
 
     ts_df = ctx.get("timeseries_df")

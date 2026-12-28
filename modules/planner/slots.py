@@ -53,6 +53,13 @@ def render_activity_link_action_slot(api: Any, ctx: Dict[str, Any]) -> None:
         rpe = st.slider("RPE", 1, 10, 6, key=f"lk_rpe_{activity_id}")
         if st.button("Valider l'association", type="primary", key=f"lk_ok_{activity_id}"):
             link_svc.create_link(detail.athlete_id, activity_id, opts[chosen], rpe=rpe)
+            api.telemetry.track(
+                "planner.link_activity",
+                "link",
+                module_id="planner",
+                athlete_id=detail.athlete_id,
+                metadata={"activity_id": activity_id, "rpe": int(rpe)},
+            )
             st.success("Séance associée.")
             st.rerun()
 

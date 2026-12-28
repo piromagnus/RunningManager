@@ -52,6 +52,13 @@ def render_home_page(api: Any) -> None:
             cols = st.columns(len(chunk))
             for col, (pid, lbl) in zip(cols, chunk):
                 if col.button(lbl, key=f"home_go_{pid}", use_container_width=True):
+                    api.telemetry.track(
+                        "home.quick_nav",
+                        "click",
+                        category="navigation",
+                        module_id="core",
+                        metadata={"target": pid},
+                    )
                     st.switch_page(page_map[pid])
 
     with st.expander(f"Modules installés ({active_count}/{len(manifests)} actifs)", expanded=False):

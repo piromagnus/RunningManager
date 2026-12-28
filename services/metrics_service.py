@@ -129,7 +129,12 @@ class MetricsComputationService:
             self.recompute_for_activities(missing_ids)
         return missing_ids
 
-    def recompute_for_activities(self, activity_ids: Sequence[str]) -> None:
+    def recompute_for_activities(
+        self,
+        activity_ids: Sequence[str],
+        *,
+        skip_hr_zones: bool = False,
+    ) -> None:
         """Recompute metrics for specific activities only.
 
         This method computes activity metrics only for the specified activities,
@@ -250,7 +255,8 @@ class MetricsComputationService:
 
             self._persist_frame(self.weekly_repo, [weekly_df], {athlete_id}, replace_all=False)
             self._persist_frame(self.daily_repo, [daily_df], {athlete_id}, replace_all=False)
-        self._ensure_hr_zones(sorted(activity_id_set))
+        if not skip_hr_zones:
+            self._ensure_hr_zones(sorted(activity_id_set))
 
     def recompute_single_activity(self, activity_id: str) -> None:
         if not activity_id:

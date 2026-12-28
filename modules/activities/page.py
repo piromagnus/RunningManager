@@ -83,6 +83,7 @@ def render_activities_page(api: Any) -> None:
                 key=f"act_sports_{v}",
             )
             if f2.button("Réinitialiser", key=f"act_reset_{v}", use_container_width=True):
+                api.telemetry.track("activities.filter_reset", "click", module_id="activities", athlete_id=athlete_id)
                 st.session_state["act_filter_v"] = v + 1
                 st.rerun(scope="fragment")
 
@@ -151,12 +152,27 @@ def render_activities_page(api: Any) -> None:
                                 type="primary",
                                 use_container_width=True,
                             ):
+                                api.telemetry.track(
+                                    "activities.open_detail",
+                                    "click",
+                                    category="navigation",
+                                    module_id="activities",
+                                    athlete_id=athlete_id,
+                                    metadata={"activity_id": str(row.activityId), "sport": str(row.sportType)},
+                                )
                                 st.session_state["selected_activity_id"] = str(row.activityId)
                                 st.session_state["activity_detail_id"] = str(row.activityId)
                                 st.switch_page(st.session_state["_page_map"]["activity_detail"])
 
         if len(filtered) > page_size:
             if st.button("Charger plus", use_container_width=True):
+                api.telemetry.track(
+                    "activities.load_more",
+                    "click",
+                    module_id="activities",
+                    athlete_id=athlete_id,
+                    metadata={"new_limit": page_size + 24},
+                )
                 st.session_state["act_limit"] = page_size + 24
                 st.rerun(scope="fragment")
 

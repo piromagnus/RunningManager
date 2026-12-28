@@ -8,6 +8,7 @@ ModuleRegistry, and constructs responsive top st.navigation dynamically.
 
 from __future__ import annotations
 
+import time
 from typing import Callable, Dict, List
 
 import streamlit as st
@@ -25,11 +26,32 @@ _SECONDARY_PAGE_IDS = frozenset({"activity_detail", "session_detail", "session_c
 
 
 def _make_page_fn(
-    api: CoreAPI, page_id: str, render_fn: Callable[[CoreAPI], None]
+    api: CoreAPI,
+    page_id: str,
+    render_fn: Callable[[CoreAPI], None],
+    *,
+    module_id: str = "core",
 ) -> Callable[[], None]:
     def _run() -> None:
-        render_mobile_nav(page_id)
-        render_fn(api)
+        t0 = time.perf_counter()
+        try:
+            render_mobile_nav(page_id)
+            render_fn(api)
+        except Exception as exc:
+            dur = (time.perf_counter() - t0) * 1000.0
+            api.telemetry.track(
+                f"page.{page_id}",
+                "render_error",
+                category="error",
+                module_id=module_id,
+                status="error",
+                duration_ms=dur,
+                metadata={"error_type": type(exc).__name__},
+            )
+            raise
+        else:
+            dur = (time.perf_counter() - t0) * 1000.0
+            api.telemetry.track_page_view(page_id, module_id=module_id, duration_ms=dur)
 
     return _run
 
@@ -75,9 +97,10 @@ def main() -> None:
     primary_pages: List[st.Page] = [home_page]
     secondary_pages: List[st.Page] = []
 
+    page_owner = api.registry.page_module_map()
     for spec in api.registry.enabled_pages():
         page = st.Page(
-            _make_page_fn(api, spec.page_id, spec.render),
+            _make_page_fn(api, spec.page_id, spec.render, module_id=page_owner.get(spec.page_id, "core")),
             title=spec.title,
             icon=spec.icon,
             url_path=spec.url_path or spec.page_id,

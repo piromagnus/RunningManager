@@ -83,6 +83,111 @@ class ActivityMetadataService:
         self.activities = ActivitiesRepo(storage)
         self.state_repo = ActivityMetadataStateRepo(storage)
 
+    def load_state_map(self) -> Dict[str, Dict[str, Any]]:
+        """Load all persisted metadata state rows once into an O(1) dict keyed by activityId."""
+        df = self.state_repo.list()
+        if df.empty or "activityId" not in df.columns:
+            return {}
+        return {str(r["activityId"]): dict(r) for _, r in df.iterrows() if str(r.get("activityId") or "")}
+
+    def save_state_updates(self, updates: Mapping[str, Mapping[str, Any]]) -> None:
+        """Persist a batch of activity_metadata_state upserts in one single table write."""
+        if not updates:
+            return
+        df = self.state_repo.list()
+        rows_by_id: Dict[str, Dict[str, Any]] = {}
+        if not df.empty and "activityId" in df.columns:
+            for _, r in df.iterrows():
+                aid = str(r.get("activityId") or "")
+                if aid:
+                    rows_by_id[aid] = {h: r.get(h, "") for h in self.state_repo.headers}
+        for aid, payload in updates.items():
+            key = str(aid)
+            merged = dict(rows_by_id.get(key, {h: "" for h in self.state_repo.headers}))
+            merged["activityId"] = key
+            for h in self.state_repo.headers:
+                if h in payload:
+                    merged[h] = payload[h]
+            rows_by_id[key] = merged
+        out_df = pd.DataFrame(list(rows_by_id.values()), columns=self.state_repo.headers)
+        self.storage.write_csv(self.state_repo.file_name, out_df)
+
+    @staticmethod
+    def compute_remote_reconciliation(
+        *,
+        remote_name: str,
+        remote_description: str = "",
+        source: str = "garmin",
+        current_row: Mapping[str, Any],
+        existing_state: Optional[Mapping[str, Any]],
+        raw_detail: Optional[Mapping[str, Any]] = None,
+    ) -> tuple[bool, Optional[Dict[str, Any]]]:
+        """Pure in-memory reconciliation returning `(proposal_created, new_state_row_or_None)`.
+
+        Returns `(False, None)` immediately when the existing state already matches
+        the remote values so unchanged activities trigger zero DB writes.
+        """
+        r_name = _clean_str(remote_name)
+        r_desc = _clean_str(remote_description)
+        cur_name = _clean_str(current_row.get("name"))
+        cur_desc = _clean_str(current_row.get("description")) or _clean_str(
+            (raw_detail or {}).get("description") or (raw_detail or {}).get("private_note")
+        )
+
+        if existing_state is None:
+            base_name = _clean_str((raw_detail or {}).get("name")) or cur_name
+            base_desc = _clean_str(
+                (raw_detail or {}).get("description") or (raw_detail or {}).get("private_note")
+            ) or cur_desc
+            local_name_edited = bool(cur_name and base_name and cur_name != base_name)
+            local_desc_edited = bool(cur_desc and base_desc and cur_desc != base_desc)
+            existing_pending_name = ""
+            existing_pending_desc = ""
+        else:
+            base_name = _clean_str(existing_state.get("lastRemoteName"))
+            base_desc = _clean_str(existing_state.get("lastRemoteDescription"))
+            local_name_edited = _clean_bool(existing_state.get("localNameEdited"))
+            local_desc_edited = _clean_bool(existing_state.get("localDescriptionEdited"))
+            existing_pending_name = _clean_str(existing_state.get("pendingRemoteName"))
+            existing_pending_desc = _clean_str(existing_state.get("pendingRemoteDescription"))
+
+        name_changed_remotely = bool(r_name) and (r_name != base_name) and (r_name != cur_name)
+        desc_changed_remotely = bool(r_desc) and (r_desc != base_desc) and (r_desc != cur_desc)
+
+        pending_name = (
+            r_name
+            if name_changed_remotely
+            else (existing_pending_name if existing_pending_name != cur_name else "")
+        )
+        pending_desc = (
+            r_desc
+            if desc_changed_remotely
+            else (existing_pending_desc if existing_pending_desc != cur_desc else "")
+        )
+
+        has_proposal = bool(pending_name or pending_desc)
+        next_source = source if has_proposal else ""
+        if existing_state is not None:
+            if (
+                pending_name == existing_pending_name
+                and pending_desc == existing_pending_desc
+                and next_source == _clean_str(existing_state.get("pendingSource"))
+            ):
+                return False, None
+
+        return (
+            name_changed_remotely or desc_changed_remotely,
+            {
+                "localNameEdited": local_name_edited,
+                "localDescriptionEdited": local_desc_edited,
+                "lastRemoteName": base_name,
+                "lastRemoteDescription": base_desc,
+                "pendingRemoteName": pending_name,
+                "pendingRemoteDescription": pending_desc,
+                "pendingSource": next_source,
+            },
+        )
+
     def record_remote_baseline(
         self,
         activity_id: str,

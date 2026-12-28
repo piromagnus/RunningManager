@@ -37,6 +37,7 @@ def render_session_detail_page(api: Any) -> None:
     if c1.button("← Retour au Planner"):
         st.switch_page(st.session_state["_page_map"]["planner"])
     if c2.button("✏️ Éditer dans le Planner", type="primary"):
+        api.telemetry.track("planner.edit_session_jump", "click", category="navigation", module_id="planner")
         st.session_state["planner_edit_sid"] = str(sid)
         st.switch_page(st.session_state["_page_map"]["planner"])
 
@@ -89,6 +90,13 @@ def render_session_creator_page(api: Any) -> None:
                         "plannedAscentM": int(asc_m),
                         "notes": notes.strip(),
                     },
+                )
+                api.telemetry.track(
+                    "planner.create_template",
+                    "submit",
+                    module_id="planner",
+                    athlete_id=athlete_id,
+                    metadata={"base_type": base_type},
                 )
                 st.success(f"Modèle « {title.strip()} » enregistré.")
                 st.rerun()

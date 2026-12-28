@@ -127,6 +127,31 @@ class DuckDBStore:
                 )
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS _app_flags (
+                    key VARCHAR PRIMARY KEY,
+                    value VARCHAR NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS telemetry_events (
+                    event_id VARCHAR PRIMARY KEY,
+                    ts_utc TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    session_id VARCHAR NOT NULL DEFAULT '',
+                    category VARCHAR NOT NULL,
+                    module_id VARCHAR NOT NULL DEFAULT 'core',
+                    feature VARCHAR NOT NULL,
+                    action VARCHAR NOT NULL,
+                    status VARCHAR NOT NULL DEFAULT 'ok',
+                    duration_ms DOUBLE,
+                    athlete_id VARCHAR DEFAULT '',
+                    metadata_json VARCHAR DEFAULT '{}'
+                )
+                """
+            )
 
     # ------------------------------------------------------------------
     # Version tracking (for surgical Streamlit cache invalidation)
@@ -192,6 +217,113 @@ class DuckDBStore:
                 return loaded if isinstance(loaded, dict) else {}
             except Exception:
                 return {}
+
+    # ------------------------------------------------------------------
+    # App flags & Action Telemetry storage (excluded from CSV exports)
+    # ------------------------------------------------------------------
+    def get_app_flag(self, key: str, default: str = "") -> str:
+        with self._cursor() as cur:
+            row = cur.execute("SELECT value FROM _app_flags WHERE key = ?", [key]).fetchone()
+            return str(row[0]) if row and row[0] is not None else default
+
+    def set_app_flag(self, key: str, value: str) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO _app_flags (key, value)
+                VALUES (?, ?)
+                ON CONFLICT (key) DO UPDATE SET value = excluded.value
+                """,
+                [key, str(value)],
+            )
+
+    def append_telemetry_event(
+        self,
+        *,
+        event_id: str,
+        ts_utc: str,
+        session_id: str,
+        category: str,
+        module_id: str,
+        feature: str,
+        action: str,
+        status: str = "ok",
+        duration_ms: Optional[float] = None,
+        athlete_id: str = "",
+        metadata_json: str = "{}",
+    ) -> None:
+        with self._cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO telemetry_events (
+                    event_id, ts_utc, session_id, category, module_id,
+                    feature, action, status, duration_ms, athlete_id, metadata_json
+                )
+                VALUES (?, CAST(? AS TIMESTAMPTZ), ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    event_id,
+                    ts_utc,
+                    session_id,
+                    category,
+                    module_id,
+                    feature,
+                    action,
+                    status,
+                    duration_ms,
+                    athlete_id,
+                    metadata_json,
+                ],
+            )
+
+    def query_telemetry_events(
+        self,
+        *,
+        since_utc: Optional[str] = None,
+        module_id: Optional[str] = None,
+        category: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> pd.DataFrame:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if since_utc:
+            clauses.append("ts_utc >= CAST(? AS TIMESTAMPTZ)")
+            params.append(since_utc)
+        if module_id:
+            clauses.append("module_id = ?")
+            params.append(module_id)
+        if category:
+            clauses.append("category = ?")
+            params.append(category)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = f"LIMIT {int(limit)}" if limit is not None and int(limit) > 0 else ""
+        sql = (
+            "SELECT event_id, ts_utc, session_id, category, module_id, feature, "
+            f"action, status, duration_ms, athlete_id, metadata_json "
+            f"FROM telemetry_events {where} ORDER BY ts_utc DESC {lim}"
+        )
+        with self._cursor() as cur:
+            return cur.execute(sql, params).df()
+
+    def purge_telemetry_events(self, *, older_than_utc: Optional[str] = None) -> int:
+        with self._cursor() as cur:
+            if older_than_utc:
+                before = cur.execute(
+                    "SELECT COUNT(*) FROM telemetry_events WHERE ts_utc < CAST(? AS TIMESTAMPTZ)",
+                    [older_than_utc],
+                ).fetchone()
+                cur.execute(
+                    "DELETE FROM telemetry_events WHERE ts_utc < CAST(? AS TIMESTAMPTZ)",
+                    [older_than_utc],
+                )
+            else:
+                before = cur.execute("SELECT COUNT(*) FROM telemetry_events").fetchone()
+                cur.execute("DELETE FROM telemetry_events")
+            return int(before[0]) if before else 0
 
     def set_module_config(self, module_id: str, config: Dict[str, Any]) -> None:
         payload = json.dumps(config, ensure_ascii=False)

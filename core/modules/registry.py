@@ -8,6 +8,7 @@ dependency checks, EventBus hook binding, and UI Slot collection.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Sequence
 
 from core.events import EventBus
@@ -20,9 +21,15 @@ LOGGER = logging.getLogger(__name__)
 class ModuleRegistry:
     """Central registry for pluggable RunningManager modules."""
 
-    def __init__(self, store: DuckDBStore, event_bus: EventBus) -> None:
+    def __init__(
+        self,
+        store: DuckDBStore,
+        event_bus: EventBus,
+        telemetry: Optional[Any] = None,
+    ) -> None:
         self._store = store
         self._event_bus = event_bus
+        self._telemetry = telemetry
         self._manifests: Dict[str, ModuleManifest] = {}
         self._order: List[str] = []
         self._event_bus.set_enabled_checker(self.is_enabled)
@@ -93,12 +100,34 @@ class ModuleRegistry:
         if module_id not in self._manifests:
             raise KeyError(f"Unknown module '{module_id}'")
         self._store.set_module_enabled(module_id, enabled)
+        if self._telemetry is not None:
+            self._telemetry.track(
+                "settings.module_toggle",
+                "enable" if enabled else "disable",
+                module_id="core",
+                metadata={"target_module": module_id, "enabled": bool(enabled)},
+            )
 
-    def set_preset(self, enabled_ids: Sequence[str]) -> None:
+    def set_preset(self, enabled_ids: Sequence[str], *, preset_name: str = "custom") -> None:
         """Enable only modules in enabled_ids and disable all others."""
         enabled_set = set(enabled_ids)
         for mid in self._order:
             self._store.set_module_enabled(mid, mid in enabled_set)
+        if self._telemetry is not None:
+            self._telemetry.track(
+                "settings.module_preset",
+                "apply",
+                module_id="core",
+                metadata={"preset": preset_name, "enabled_count": len(enabled_set)},
+            )
+
+    def page_module_map(self) -> Dict[str, str]:
+        """Map every registered page_id to its owning module_id."""
+        mapping: Dict[str, str] = {}
+        for mid in self._order:
+            for spec in self._manifests[mid].pages:
+                mapping[spec.page_id] = mid
+        return mapping
 
     def enabled_pages(self) -> List[PageSpec]:
         pages: List[PageSpec] = []
@@ -116,7 +145,7 @@ class ModuleRegistry:
                 continue
             for contrib in self._manifests[mid].slots:
                 if contrib.slot == slot_name:
-                    items.append(contrib)
+                    items.append(contrib if contrib.module_id else replace(contrib, module_id=mid))
         return sorted(items, key=lambda c: (c.order, c.title))
 
     def dependents_of(self, module_id: str) -> List[str]:

@@ -47,6 +47,7 @@ def render_athlete_page(api: Any) -> None:
                                 "weightKg": float(weight),
                             }
                         )
+                        api.telemetry.track("athlete.create", "submit", module_id="core")
                         st.success(f"Athlète « {name.strip()} » ajouté.")
                         st.rerun()
 
@@ -98,6 +99,7 @@ def render_athlete_page(api: Any) -> None:
                     }
                 )
                 athletes_repo.update(athlete_id, updated)
+                api.telemetry.track("athlete.update", "submit", module_id="core", athlete_id=athlete_id)
                 st.success("Profil athlète mis à jour.")
                 st.rerun()
 
@@ -119,6 +121,13 @@ def render_athlete_page(api: Any) -> None:
                 edited_clean["athleteId"] = athlete_id
                 combined = pd.concat([other, edited_clean], ignore_index=True)
                 api.store.write_csv(thresholds_repo.file_name, combined)
+                api.telemetry.track(
+                    "athlete.save_thresholds",
+                    "save",
+                    module_id="core",
+                    athlete_id=athlete_id,
+                    metadata={"rows": len(edited_clean)},
+                )
                 st.success("Seuils enregistrés.")
                 st.rerun()
         else:
@@ -139,5 +148,6 @@ def render_athlete_page(api: Any) -> None:
                             "speedKmh": float(pace),
                         }
                     )
+                    api.telemetry.track("athlete.add_threshold", "submit", module_id="core", athlete_id=athlete_id)
                     st.success("Seuil ajouté.")
                     st.rerun()

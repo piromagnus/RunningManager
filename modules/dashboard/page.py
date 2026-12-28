@@ -58,6 +58,12 @@ def render_dashboard_page(api: Any) -> None:
             key="dash_metric",
         )
         metric_col, metric_lbl = metric_choice
+        api.telemetry.track_value_change(
+            "dash_window", window_days, feature="dashboard.window_change", module_id="dashboard"
+        )
+        api.telemetry.track_value_change(
+            "dash_metric", metric_col, feature="dashboard.metric_change", module_id="dashboard"
+        )
 
         if window_days < 9999:
             cutoff = (dt.date.today() - dt.timedelta(days=window_days)).isoformat()

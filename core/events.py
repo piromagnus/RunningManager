@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import time
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Tuple, Type, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type, TypeVar
 
 LOGGER = logging.getLogger(__name__)
 
@@ -57,9 +58,14 @@ class _RegisteredHandler:
 class EventBus:
     """Synchronous typed pub/sub bus aware of module activation state."""
 
-    def __init__(self, is_module_enabled: Optional[Callable[[str], bool]] = None) -> None:
+    def __init__(
+        self,
+        is_module_enabled: Optional[Callable[[str], bool]] = None,
+        telemetry: Optional[Any] = None,
+    ) -> None:
         self._subscribers: Dict[Type[DomainEvent], List[_RegisteredHandler]] = {}
         self._is_module_enabled = is_module_enabled or (lambda _mid: True)
+        self._telemetry = telemetry
 
     def set_enabled_checker(self, checker: Callable[[str], bool]) -> None:
         self._is_module_enabled = checker
@@ -77,18 +83,48 @@ class EventBus:
     def publish(self, event: DomainEvent) -> int:
         """Dispatch event to all active subscribers. Returns count invoked."""
         invoked = 0
+        failed = 0
+        t0 = time.perf_counter()
+        ev_name = type(event).__name__
         for reg in self._subscribers.get(type(event), []):
             if reg.module_id != "core" and not self._is_module_enabled(reg.module_id):
                 continue
             try:
                 reg.handler(event)
                 invoked += 1
-            except Exception:
+            except Exception as exc:
+                failed += 1
                 LOGGER.exception(
                     "Event handler failed for %s in module '%s'",
-                    type(event).__name__,
+                    ev_name,
                     reg.module_id,
                 )
+                if self._telemetry is not None:
+                    self._telemetry.track(
+                        f"event.{ev_name}",
+                        "handler_error",
+                        category="error",
+                        module_id=reg.module_id,
+                        status="error",
+                        metadata={"error_type": type(exc).__name__},
+                    )
+        if self._telemetry is not None:
+            dur = (time.perf_counter() - t0) * 1000.0
+            meta: Dict[str, Any] = {"invoked": invoked, "failed": failed}
+            if hasattr(event, "source"):
+                meta["source"] = getattr(event, "source")
+            if hasattr(event, "activity_ids"):
+                meta["activities_count"] = len(getattr(event, "activity_ids") or ())
+            self._telemetry.track(
+                f"event.{ev_name}",
+                "publish",
+                category="event_bus",
+                module_id="core",
+                status="error" if failed else "ok",
+                duration_ms=dur,
+                athlete_id=getattr(event, "athlete_id", None) or "",
+                metadata=meta,
+            )
         return invoked
 
     def clear(self) -> None:

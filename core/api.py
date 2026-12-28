@@ -17,6 +17,7 @@ from core.events import EventBus
 from core.modules.contract import ModuleManifest
 from core.modules.registry import ModuleRegistry
 from core.storage.duckdb_store import DuckDBStore
+from core.telemetry import TelemetryService
 
 LOGGER = logging.getLogger(__name__)
 
@@ -26,12 +27,13 @@ _API_CACHE: Dict[str, "CoreAPI"] = {}
 
 @dataclass
 class CoreAPI:
-    """Façade unifying config, DuckDB/Parquet store, EventBus, and ModuleRegistry."""
+    """Façade unifying config, DuckDB/Parquet store, EventBus, ModuleRegistry, and Telemetry."""
 
     config: Config
     store: DuckDBStore
     events: EventBus
     registry: ModuleRegistry
+    telemetry: TelemetryService
 
     @property
     def data_dir(self) -> Path:
@@ -58,9 +60,10 @@ def create_core_api(
     """Create a fresh CoreAPI instance (ideal for tests and isolated runs)."""
     cfg = config or load_config()
     store = DuckDBStore(base_dir=cfg.data_dir)
-    events = EventBus()
-    registry = ModuleRegistry(store=store, event_bus=events)
-    api = CoreAPI(config=cfg, store=store, events=events, registry=registry)
+    telemetry = TelemetryService(store=store)
+    events = EventBus(telemetry=telemetry)
+    registry = ModuleRegistry(store=store, event_bus=events, telemetry=telemetry)
+    api = CoreAPI(config=cfg, store=store, events=events, registry=registry, telemetry=telemetry)
     if auto_migrate:
         api.ensure_migrated()
     if manifests:

@@ -19,6 +19,7 @@ data/exp_perf_predictions/
 data/running_manager.duckdb*
 data/parquet/
 data/portable_export_csv/
+data/logs/
 
 .python-version
 .venv/

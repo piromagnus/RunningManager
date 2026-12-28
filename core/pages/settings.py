@@ -13,6 +13,7 @@ from typing import Any, Dict
 import streamlit as st
 
 from core.metrics import MetricsEngine
+from core.pages.telemetry_view import render_telemetry_tab
 from core.ui.components import render_slot_sections, select_athlete
 from persistence.repositories import SettingsRepo
 from utils.coercion import coerce_float, coerce_int
@@ -35,10 +36,13 @@ def _render_modules_tab(api: Any) -> None:
 
     p1, p2, _ = st.columns([1, 1, 3])
     if p1.button("Tout activer", use_container_width=True):
-        api.registry.set_preset(all_ids)
+        api.registry.set_preset(all_ids, preset_name="all")
         st.rerun()
     if p2.button("Mode essentiel", use_container_width=True):
-        api.registry.set_preset(["activities", "dashboard", "integrations_strava", "integrations_garmin"])
+        api.registry.set_preset(
+            ["activities", "dashboard", "integrations_strava", "integrations_garmin"],
+            preset_name="essential",
+        )
         st.rerun()
 
     by_cat: Dict[str, list] = {}
@@ -137,6 +141,7 @@ def _render_coach_and_data_tab(api: Any, athlete_id: str | None) -> None:
                 }
             )
             settings_repo.update("coach-1", payload)
+            api.telemetry.track("settings.save_coach", "save", module_id="core")
             st.success("Réglages enregistrés.")
 
     st.markdown("#### Moteur DuckDB + Parquet & Maintenance")
@@ -149,28 +154,40 @@ def _render_coach_and_data_tab(api: Any, athlete_id: str | None) -> None:
     engine = MetricsEngine(api)
     if b1.button("Recalculer métriques manquantes", disabled=not athlete_id, use_container_width=True):
         assert athlete_id is not None
-        ids = engine.recompute_missing(athlete_id)
+        with api.telemetry.measure(
+            "settings.recompute_missing", "recompute", module_id="core", athlete_id=athlete_id
+        ) as meta:
+            ids = engine.recompute_missing(athlete_id)
+            meta["recomputed"] = len(ids)
         st.success(f"{len(ids)} activité(s) recalculée(s).")
     if b2.button("Tout recalculer", use_container_width=True):
-        with st.spinner("Recalcul global en cours..."):
-            engine.recompute_all(athlete_id=athlete_id)
+        with api.telemetry.measure(
+            "settings.recompute_all", "recompute", module_id="core", athlete_id=athlete_id or ""
+        ):
+            with st.spinner("Recalcul global en cours..."):
+                engine.recompute_all(athlete_id=athlete_id)
         st.success("Toutes les métriques ont été recalculées.")
     if b3.button("Compacter Parquet ZSTD", use_container_width=True):
-        for ds in ("timeseries", "metrics_ts", "laps", "hr_zones", "speed_profil"):
-            api.store.compact_dataset_to_parquet(ds)
+        with api.telemetry.measure("settings.compact_parquet", "compact", module_id="core"):
+            for ds in ("timeseries", "metrics_ts", "laps", "hr_zones", "speed_profil"):
+                api.store.compact_dataset_to_parquet(ds)
         st.success("Datasets Parquet compactés.")
     if b4.button("Exporter CSV portable", use_container_width=True):
         export_dir = Path(api.config.data_dir) / "portable_export_csv"
-        res = api.store.export_to_csv(export_dir, include_timeseries=False)
+        with api.telemetry.measure("settings.export_csv", "export", module_id="core") as meta:
+            res = api.store.export_to_csv(export_dir, include_timeseries=False)
+            meta["tables"] = int(res.get("tables_exported", 0))
         st.success(f"{res['tables_exported']} tables exportées vers `{export_dir}` (sans secrets).")
 
 
 def render_settings_page(api: Any) -> None:
-    """Render core Settings page with module activation, data tools, and integration slots."""
+    """Render core Settings page with module activation, data tools, integrations, and telemetry."""
     st.title("Settings")
     athlete_id = select_athlete(api, key="settings_athlete_id")
 
-    tab_mod, tab_data, tab_int = st.tabs(["🧩 Modules", "⚙️ Coach & Données", "🔌 Intégrations"])
+    tab_mod, tab_data, tab_int, tab_tel = st.tabs(
+        ["🧩 Modules", "⚙️ Coach & Données", "🔌 Intégrations", "📊 Télémétrie"]
+    )
     with tab_mod:
         _render_modules_tab(api)
     with tab_data:
@@ -181,3 +198,5 @@ def render_settings_page(api: Any) -> None:
             st.info("Aucun module d'intégration actif. Activez Strava ou Garmin dans l'onglet **Modules**.")
         else:
             render_slot_sections(api, "settings.integrations", {"athlete_id": athlete_id})
+    with tab_tel:
+        render_telemetry_tab(api)

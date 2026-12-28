@@ -72,24 +72,34 @@ def render_race_pacing_page(api: Any) -> None:
                         st.session_state["rp_aid_km"] = aid_km
                         st.session_state["rp_segments"] = segs
                         st.session_state.pop("rp_replan_source_id", None)
+                        api.telemetry.track(
+                            "race_pacing.load_race",
+                            "load",
+                            module_id="race_pacing",
+                            metadata={"race_id": rid},
+                        )
     with c_up:
         gpx_file = st.file_uploader("Charger un GPX (trace ou itinéraire)", type=["gpx"], key="rp_gpx")
         if gpx_file is not None and st.button("Segmenter le parcours", type="primary"):
-            ts = parse_gpx_to_timeseries(gpx_file.getvalue())
-            if ts is None or ts.empty:
-                st.error(
-                    "Fichier GPX invalide ou incomplet (vérifiez qu'il contient une trace "
-                    "ou un itinéraire d'au moins 100 points)."
-                )
-            else:
-                metrics_df = pacer_svc.preprocess_timeseries_for_pacing(ts)
-                segs = pacer_svc.segment_course(metrics_df, aid_stations_km=[])
-                st.session_state["rp_race_id"] = None
-                st.session_state["rp_race_name"] = gpx_file.name.rsplit(".", 1)[0]
-                st.session_state["rp_metrics"] = metrics_df
-                st.session_state["rp_segments"] = segs
-                st.session_state["rp_aid_km"] = []
-                st.session_state.pop("rp_replan_source_id", None)
+            with api.telemetry.measure("race_pacing.segment_gpx", "segment", module_id="race_pacing") as meta:
+                ts = parse_gpx_to_timeseries(gpx_file.getvalue())
+                if ts is None or ts.empty:
+                    meta["valid"] = False
+                    st.error(
+                        "Fichier GPX invalide ou incomplet (vérifiez qu'il contient une trace "
+                        "ou un itinéraire d'au moins 100 points)."
+                    )
+                else:
+                    metrics_df = pacer_svc.preprocess_timeseries_for_pacing(ts)
+                    segs = pacer_svc.segment_course(metrics_df, aid_stations_km=[])
+                    meta["valid"] = True
+                    meta["segments"] = len(segs)
+                    st.session_state["rp_race_id"] = None
+                    st.session_state["rp_race_name"] = gpx_file.name.rsplit(".", 1)[0]
+                    st.session_state["rp_metrics"] = metrics_df
+                    st.session_state["rp_segments"] = segs
+                    st.session_state["rp_aid_km"] = []
+                    st.session_state.pop("rp_replan_source_id", None)
 
     metrics_df = st.session_state.get("rp_metrics")
     segments_df = st.session_state.get("rp_segments")
@@ -109,6 +119,12 @@ def render_race_pacing_page(api: Any) -> None:
         aids = [float(x.strip()) for x in aid_raw.split(",") if x.strip()]
         st.session_state["rp_aid_km"] = aids
         st.session_state["rp_segments"] = pacer_svc.segment_course(metrics_df, aid_stations_km=aids)
+        api.telemetry.track(
+            "race_pacing.apply_aid_stations",
+            "apply",
+            module_id="race_pacing",
+            metadata={"aid_count": len(aids)},
+        )
         st.rerun()
 
     edited_segs = st.data_editor(segments_df, use_container_width=True, key="rp_seg_editor")
@@ -139,4 +155,10 @@ def render_race_pacing_page(api: Any) -> None:
         st.session_state["rp_race_id"] = saved_id
         st.session_state["rp_race_name"] = race_name.strip()
         st.session_state["rp_segments"] = edited_segs
+        api.telemetry.track(
+            "race_pacing.save_race",
+            "save",
+            module_id="race_pacing",
+            metadata={"race_id": saved_id, "segments": len(edited_segs)},
+        )
         st.success(f"Course enregistrée (`{saved_id}`).")

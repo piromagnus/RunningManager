@@ -10,7 +10,8 @@ Indispensable foundation of RunningManager. **Invariant**: `core/` MUST NEVER im
 | `core/config.py` | `.env` configuration loader + `redact()` |
 | `core/security.py` | Fernet encryption/decryption (`get_fernet`, `encrypt_text`, `decrypt_text`) |
 | `core/time.py` | Vectorized UTC timestamp parser, `sort_by_timestamp`, ISO week helpers |
-| `core/events.py` | Typed `EventBus` (auto-skips handlers of disabled modules) |
+| `core/events.py` | Typed `EventBus` (auto-skips handlers of disabled modules & emits telemetry) |
+| `core/telemetry.py` | Dual-sink action logging & usage telemetry (`telemetry_events` in DuckDB + rotated `data/logs/actions.jsonl`, secret redaction, rerun deduplication, used-vs-unused feature catalog) |
 | `core/storage/duckdb_store.py` | Embedded `DuckDBStore` + ZSTD Parquet datasets + CSV migration & portable export + `module_settings` |
 | `core/modules/contract.py` | `ModuleManifest`, `PageSpec`, `SlotContribution`, `EventSubscription` |
 | `core/modules/registry.py` | `ModuleRegistry` (toggles, dependencies, pages, UI slots, EventBus hooks) |

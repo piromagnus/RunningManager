@@ -114,6 +114,13 @@ def render_activity_detail_page(api: Any) -> None:
                 use_container_width=True,
             ):
                 metadata_svc.accept_proposal(activity_id)
+                api.telemetry.track(
+                    "activity.accept_proposal",
+                    "click",
+                    module_id="activities",
+                    athlete_id=athlete_id or "",
+                    metadata={"activity_id": activity_id, "source": pending_prop.source},
+                )
                 st.toast("Titre / description mis à jour depuis la source distante.")
                 st.rerun()
             if p_keep.button(
@@ -122,6 +129,13 @@ def render_activity_detail_page(api: Any) -> None:
                 use_container_width=True,
             ):
                 metadata_svc.dismiss_proposal(activity_id)
+                api.telemetry.track(
+                    "activity.dismiss_proposal",
+                    "click",
+                    module_id="activities",
+                    athlete_id=athlete_id or "",
+                    metadata={"activity_id": activity_id, "source": pending_prop.source},
+                )
                 st.toast("Version locale conservée.")
                 st.rerun()
 
@@ -137,9 +151,24 @@ def render_activity_detail_page(api: Any) -> None:
                         description=new_desc,
                         raw_detail=detail.raw_detail,
                     )
+                    api.telemetry.track(
+                        "activity.edit_metadata",
+                        "save",
+                        module_id="activities",
+                        athlete_id=athlete_id or "",
+                        metadata={"activity_id": activity_id, "has_desc": bool(new_desc.strip())},
+                    )
                     st.success("Titre et description enregistrés (protégés lors des prochaines synchros).")
                     st.rerun()
                 except Exception as exc:
+                    api.telemetry.track(
+                        "activity.edit_metadata",
+                        "save",
+                        category="error",
+                        module_id="activities",
+                        status="error",
+                        metadata={"activity_id": activity_id, "error_type": type(exc).__name__},
+                    )
                     st.error(f"Impossible d'enregistrer : {exc}")
 
     s = detail.summary
@@ -159,7 +188,14 @@ def render_activity_detail_page(api: Any) -> None:
     with st.expander("Actions & Export (GPX, Recalcul, Lien, Replan)", expanded=False):
         cols = st.columns(2 + len(action_contribs))
         if cols[0].button("Recalculer métriques", key=f"det_rec_{activity_id}", use_container_width=True):
-            MetricsEngine(api).recompute_for_activities([activity_id], athlete_id=detail.athlete_id)
+            with api.telemetry.measure(
+                "activity.recompute_metrics",
+                "recompute",
+                module_id="activities",
+                athlete_id=detail.athlete_id,
+                metadata={"activity_id": activity_id},
+            ):
+                MetricsEngine(api).recompute_for_activities([activity_id], athlete_id=detail.athlete_id)
             st.success("Métriques recalculées.")
             st.rerun()
 
@@ -167,13 +203,20 @@ def render_activity_detail_page(api: Any) -> None:
             build_gpx_export(ts_df, name=detail.title or f"activity-{activity_id}") if not ts_df.empty else None
         )
         if gpx_bytes:
-            cols[1].download_button(
+            if cols[1].download_button(
                 "Exporter GPX",
                 data=gpx_bytes,
                 file_name=f"activity-{activity_id}.gpx",
                 mime="application/gpx+xml",
                 use_container_width=True,
-            )
+            ):
+                api.telemetry.track(
+                    "activity.export_gpx",
+                    "export",
+                    module_id="activities",
+                    athlete_id=detail.athlete_id,
+                    metadata={"activity_id": activity_id, "bytes": len(gpx_bytes)},
+                )
         else:
             cols[1].button("Exporter GPX", disabled=True, use_container_width=True)
 
