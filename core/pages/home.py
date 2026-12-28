@@ -1,12 +1,12 @@
 """Copyright (C) 2025 Pierre Marrec
 SPDX-License-Identifier: GPL-3.0-or-later
 
-Core Home page: quick overview of active modules, storage health, and env.
+Core Home page: 1-tap mobile/desktop launcher, storage health, active modules, and env.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, List, Tuple
 
 import streamlit as st
 
@@ -34,20 +34,42 @@ def render_home_page(api: Any) -> None:
         ]
     )
 
-    st.subheader("Modules installés")
-    cols = st.columns(3)
-    for idx, manifest in enumerate(manifests):
-        enabled = api.registry.is_enabled(manifest.id)
-        badge = "Actif" if enabled else "Désactivé"
-        with cols[idx % 3]:
-            st.markdown(
-                f'<div class="rm-card">'
-                f"<strong>{manifest.icon} {manifest.name}</strong> "
-                f'<span class="rm-badge">{badge}</span>'
-                f'<div style="font-size:0.84rem;color:#94A3B8;margin-top:6px;">'
-                f"{manifest.description}</div></div>",
-                unsafe_allow_html=True,
-            )
+    # 1-tap Quick Launcher for primary active pages (ideal on mobile)
+    page_map = st.session_state.get("_page_map") or {}
+    quick_targets: List[Tuple[str, str]] = [
+        ("dashboard", "📊 Dashboard"),
+        ("activities", "🏃 Activités"),
+        ("analytics", "📈 Analytics"),
+        ("planner", "📅 Planner"),
+        ("race_pacing", "⛰️ Race Pacing"),
+        ("settings", "⚙️ Settings"),
+    ]
+    available = [(pid, lbl) for pid, lbl in quick_targets if pid in page_map]
+    if available:
+        st.subheader("Accès rapide")
+        for row_start in range(0, len(available), 3):
+            chunk = available[row_start : row_start + 3]
+            cols = st.columns(len(chunk))
+            for col, (pid, lbl) in zip(cols, chunk):
+                if col.button(lbl, key=f"home_go_{pid}", use_container_width=True):
+                    st.switch_page(page_map[pid])
+
+    with st.expander(f"Modules installés ({active_count}/{len(manifests)} actifs)", expanded=False):
+        for row_start in range(0, len(manifests), 3):
+            chunk = manifests[row_start : row_start + 3]
+            cols = st.columns(len(chunk))
+            for col, manifest in zip(cols, chunk):
+                enabled = api.registry.is_enabled(manifest.id)
+                badge = "Actif" if enabled else "Désactivé"
+                with col:
+                    st.markdown(
+                        f'<div class="rm-card">'
+                        f"<strong>{manifest.icon} {manifest.name}</strong> "
+                        f'<span class="rm-badge">{badge}</span>'
+                        f'<div style="font-size:0.84rem;color:#94A3B8;margin-top:6px;">'
+                        f"{manifest.description}</div></div>",
+                        unsafe_allow_html=True,
+                    )
 
     with st.expander("Environnement (sanitized)", expanded=False):
         cfg = api.config

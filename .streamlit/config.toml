@@ -11,3 +11,6 @@ folderWatchBlacklist = [
     ".pytest_cache",
     "__pycache__",
 ]
+
+[client]
+toolbarMode = "minimal"

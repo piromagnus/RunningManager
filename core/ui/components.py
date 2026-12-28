@@ -28,8 +28,67 @@ def render_kpi_row(items: Sequence[Tuple[str, str, Optional[str]]]) -> None:
     st.markdown(f'<div class="rm-kpi-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
 
 
+def render_back_button(label: str, page_id: str, *, key: Optional[str] = None) -> None:
+    """Render a compact 1-tap navigation back button if target page exists in _page_map."""
+    page_map = st.session_state.get("_page_map") or {}
+    target = page_map.get(page_id)
+    if target is None:
+        return
+    if st.button(f"← {label}", key=key or f"back_to_{page_id}"):
+        st.switch_page(target)
+
+
+_MOBILE_NAV_LABELS: Dict[str, str] = {
+    "home": "🏔️ Accueil",
+    "dashboard": "📊 Dash",
+    "activities": "🏃 Act.",
+    "analytics": "📈 Stats",
+    "planner": "📅 Plan",
+    "race_pacing": "⛰️ Pace",
+    "athlete": "👤 Profil",
+    "settings": "⚙️ Regl.",
+}
+
+_SECONDARY_TO_PARENT: Dict[str, str] = {
+    "activity_detail": "activities",
+    "session_detail": "planner",
+    "session_creator": "planner",
+}
+
+
+def render_mobile_nav(current_page_id: str) -> None:
+    """Render a 1-tap horizontal quick-nav bar shown on mobile (<= 768px) and hidden on desktop."""
+    page_map = st.session_state.get("_page_map") or {}
+    items = [(pid, lbl) for pid, lbl in _MOBILE_NAV_LABELS.items() if pid in page_map]
+    if len(items) < 2:
+        return
+
+    parent_id = _SECONDARY_TO_PARENT.get(current_page_id, current_page_id)
+    ids = [pid for pid, _ in items]
+    labels = {pid: lbl for pid, lbl in items}
+    default_id = parent_id if parent_id in labels else ids[0]
+
+    with st.container():
+        st.markdown('<div class="rm-mobile-nav-marker"></div>', unsafe_allow_html=True)
+        chosen = st.segmented_control(
+            "Navigation",
+            options=ids,
+            default=default_id,
+            format_func=lambda pid: labels[pid],
+            selection_mode="single",
+            key=f"_mobile_nav_{current_page_id}",
+            label_visibility="collapsed",
+        )
+        if chosen and chosen != parent_id and chosen in page_map:
+            st.switch_page(page_map[chosen])
+
+
 def select_athlete(api: Any, *, key: str = "global_athlete_id") -> Optional[str]:
-    """Unified athlete selector persisted in session_state across pages."""
+    """Unified athlete selector persisted in session_state across pages.
+
+    When only one athlete exists, auto-selects it without wasting vertical space
+    on mobile screens; renders the dropdown when multiple athletes exist.
+    """
     athletes_df = api.store.read_csv("athlete.csv")
     if athletes_df.empty or "athleteId" not in athletes_df.columns:
         st.info("Aucun athlète enregistré. Créez-en un dans la page **Athlete**.")
@@ -48,6 +107,11 @@ def select_athlete(api: Any, *, key: str = "global_athlete_id") -> Optional[str]
         return None
 
     labels = list(options.keys())
+    if len(labels) == 1:
+        sole_id = options[labels[0]]
+        st.session_state["selected_athlete_id"] = sole_id
+        return sole_id
+
     current_id = st.session_state.get("selected_athlete_id")
     default_idx = 0
     if current_id:

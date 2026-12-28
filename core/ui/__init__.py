@@ -7,7 +7,9 @@ Core UI & Apache ECharts visualization kit.
 from __future__ import annotations
 
 from core.ui.components import (
+    render_back_button,
     render_kpi_row,
+    render_mobile_nav,
     render_slot_sections,
     render_slot_tabs,
     select_athlete,
@@ -36,8 +38,10 @@ __all__ = [
     "line_chart_option",
     "lttb_indices",
     "lttb_xy",
+    "render_back_button",
     "render_echarts",
     "render_kpi_row",
+    "render_mobile_nav",
     "render_slot_sections",
     "render_slot_tabs",
     "scatter_chart_option",

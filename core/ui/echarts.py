@@ -71,17 +71,18 @@ def base_option(
         "animationDuration": 280,
         "tooltip": {
             "trigger": "axis",
+            "confine": True,
             "backgroundColor": "rgba(15, 23, 42, 0.94)",
             "borderColor": "rgba(148, 163, 184, 0.25)",
             "textStyle": {"color": "#F8FAFC", "fontSize": 12},
             "axisPointer": {"type": "cross", "label": {"backgroundColor": "#334155"}},
         },
         "grid": {
-            "left": 60,
-            "right": 30,
+            "left": 10,
+            "right": 12,
             "top": top_pad,
-            "bottom": 58 if zoom else 42,
-            "containLabel": False,
+            "bottom": 54 if zoom else 36,
+            "containLabel": True,
         },
         "xAxis": {
             "type": "category",
@@ -120,15 +121,16 @@ def base_option(
             "textStyle": {"color": "#64748B", "fontSize": 11},
         }
     if zoom:
+        # Use slider-only dataZoom so touch/wheel vertical scrolling on mobile is never trapped.
         opt["dataZoom"] = [
-            {"type": "inside", "throttle": 50},
             {
                 "type": "slider",
-                "height": 18,
-                "bottom": 8,
+                "height": 22,
+                "bottom": 6,
+                "brushSelect": False,
                 "borderColor": "rgba(148,163,184,0.28)",
                 "fillerColor": "rgba(249,115,22,0.22)",
-                "textStyle": {"color": "#64748B"},
+                "textStyle": {"color": "#64748B", "fontSize": 10},
             },
         ]
     return opt
@@ -277,8 +279,9 @@ def dual_axis_chart_option(
 ) -> Dict[str, Any]:
     """Build a dual-Y-axis ECharts option (e.g., load bars + ACWR/REDI/TSB line)."""
     opt = base_option(title=title, y_name=left_name, zoom=zoom, legend=True)
-    opt["grid"]["top"] = 82 if title else 56
-    opt["grid"]["right"] = 60
+    opt["grid"]["top"] = 78 if title else 54
+    opt["grid"]["right"] = 12
+    opt["grid"]["containLabel"] = True
     opt["yAxis"] = [
         opt["yAxis"],
         {

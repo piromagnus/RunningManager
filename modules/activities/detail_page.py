@@ -1,8 +1,9 @@
 """Copyright (C) 2025 Pierre Marrec
 SPDX-License-Identifier: GPL-3.0-or-later
 
-Activity Detail page (< 190 lines): core KPIs, GPX export, ECharts timeseries
-+ elevation + PyDeck GPS map, and extensible action/tab slots for pluggable modules.
+Activity Detail page (< 190 lines): mobile-friendly back button, core KPIs,
+collapsible actions/GPX export, ECharts timeseries + elevation + PyDeck GPS map,
+and extensible action/tab slots for pluggable modules.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ import pydeck as pdk
 import streamlit as st
 
 from core.metrics import MetricsEngine
-from core.ui.components import render_kpi_row, render_slot_tabs
+from core.ui.components import render_back_button, render_kpi_row, render_slot_tabs
 from core.ui.echarts import render_echarts
 from modules.activities.charts import build_elevation_option, build_timeseries_option
 from services.activity_detail_service import ActivityDetailService
@@ -50,6 +51,8 @@ def _render_gps_map(ts_df: pd.DataFrame) -> None:
 
 def render_activity_detail_page(api: Any) -> None:
     """Render single activity detail view with dynamic module slots."""
+    render_back_button("Activités", "activities", key="detail_back_activities")
+
     acts = api.store.read_csv("activities.csv")
     activity_id = st.session_state.get("selected_activity_id") or st.session_state.get("activity_detail_id")
     if not activity_id:
@@ -95,39 +98,42 @@ def render_activity_detail_page(api: Any) -> None:
         ]
     )
 
-    # Action bar: Core actions + active module action slots
-    action_contribs = api.registry.slots_for("activity.detail.actions")
-    cols = st.columns(2 + len(action_contribs))
-    if cols[0].button("Recalculer métriques", key=f"det_rec_{activity_id}", use_container_width=True):
-        MetricsEngine(api).recompute_for_activities([activity_id], athlete_id=detail.athlete_id)
-        st.success("Métriques recalculées.")
-        st.rerun()
-
-    gpx_bytes = build_gpx_export(ts_df, name=detail.title or f"activity-{activity_id}") if not ts_df.empty else None
-    if gpx_bytes:
-        cols[1].download_button(
-            "Exporter GPX",
-            data=gpx_bytes,
-            file_name=f"activity-{activity_id}.gpx",
-            mime="application/gpx+xml",
-            use_container_width=True,
-        )
-    else:
-        cols[1].button("Exporter GPX", disabled=True, use_container_width=True)
-
+    # Collapsible action drawer keeps KPIs + tabs + charts immediately visible on phones
     ctx = {"activity_id": activity_id, "detail": detail, "timeseries_df": ts_df}
-    for col, contrib in zip(cols[2:], action_contribs):
-        with col:
-            contrib.render(api, ctx)
+    action_contribs = api.registry.slots_for("activity.detail.actions")
+    with st.expander("Actions & Export (GPX, Recalcul, Lien, Replan)", expanded=False):
+        cols = st.columns(2 + len(action_contribs))
+        if cols[0].button("Recalculer métriques", key=f"det_rec_{activity_id}", use_container_width=True):
+            MetricsEngine(api).recompute_for_activities([activity_id], athlete_id=detail.athlete_id)
+            st.success("Métriques recalculées.")
+            st.rerun()
+
+        gpx_bytes = (
+            build_gpx_export(ts_df, name=detail.title or f"activity-{activity_id}") if not ts_df.empty else None
+        )
+        if gpx_bytes:
+            cols[1].download_button(
+                "Exporter GPX",
+                data=gpx_bytes,
+                file_name=f"activity-{activity_id}.gpx",
+                mime="application/gpx+xml",
+                use_container_width=True,
+            )
+        else:
+            cols[1].button("Exporter GPX", disabled=True, use_container_width=True)
+
+        for col, contrib in zip(cols[2:], action_contribs):
+            with col:
+                contrib.render(api, ctx)
 
     # Tabs: Core Timeseries & Map + dynamic module tabs (planner, race_pacing, hr_zones, speed_profile)
     def _render_overview_tab() -> None:
         if ts_df.empty:
             st.info("Aucune série temporelle enregistrée pour cette activité.")
             return
-        render_echarts(build_timeseries_option(ts_df), height=340, key=f"ts_{activity_id}")
-        render_echarts(build_elevation_option(ts_df), height=260, key=f"el_{activity_id}")
-        with st.expander("Carte GPS", expanded=True):
+        render_echarts(build_timeseries_option(ts_df), height=320, key=f"ts_{activity_id}")
+        render_echarts(build_elevation_option(ts_df), height=250, key=f"el_{activity_id}")
+        with st.expander("🗺️ Carte GPS", expanded=False):
             _render_gps_map(ts_df)
 
     render_slot_tabs(

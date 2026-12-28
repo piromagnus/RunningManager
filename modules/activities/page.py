@@ -2,17 +2,17 @@
 SPDX-License-Identifier: GPL-3.0-or-later
 
 Activities Feed page (< 220 lines): DuckDB-backed search, 6 metric sliders,
-sport multiselect, monthly 3-column grid, pagination, and planner slot.
+sport multiselect, row-ordered responsive grid, pagination, and planner slot.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any, Optional, Tuple
 
 import pandas as pd
 import streamlit as st
 
-from core.metrics import MetricsEngine
 from core.ui.components import render_kpi_row, render_slot_sections, select_athlete
 from modules.activities.service import FastActivityFeedService
 from utils.formatting import fmt_decimal, fmt_km, fmt_m, format_duration
@@ -28,13 +28,20 @@ _DEFAULT_SPORTS = {
 }
 
 
-def _metric_slider(col: Any, label: str, series: pd.Series, *, step: float, key: str) -> Optional[Tuple[float, float]]:
+def _metric_slider(
+    col: Any, label: str, series: pd.Series, *, step: float, key: str
+) -> Optional[Tuple[float, float]]:
     vals = pd.to_numeric(series, errors="coerce").dropna()
     if vals.empty:
         return None
-    lo, hi = float(vals.min()), float(vals.max())
-    if hi <= lo:
+    raw_lo, raw_hi = float(vals.min()), float(vals.max())
+    if raw_hi <= raw_lo:
         return None
+    # Align bounds to step so Streamlit never warns about min/max/step mismatch
+    lo = round(math.floor(raw_lo / step) * step, 6)
+    hi = round(math.ceil(raw_hi / step) * step, 6)
+    if hi <= lo:
+        hi = round(lo + step, 6)
     sel = col.slider(label, min_value=lo, max_value=hi, value=(lo, hi), step=step, key=key)
     return sel if (sel[0] > lo or sel[1] < hi) else None
 
@@ -55,21 +62,30 @@ def render_activities_page(api: Any) -> None:
     @st.fragment
     def _feed_fragment() -> None:
         v = st.session_state.get("act_filter_v", 0)
-        top1, top2, top3 = st.columns([3, 3, 1])
-        query = top1.text_input("Rechercher par nom", key=f"act_q_{v}", placeholder="Ex: Belledonne, VMA...")
         sports_all = sorted(full_df["sportType"].dropna().unique().tolist())
-        defaults = [s for s in sports_all if s.replace("_", "") in {d.replace("_", "") for d in _DEFAULT_SPORTS}]
-        selected_sports = top2.multiselect(
-            "Types d'activités",
-            options=sports_all,
-            default=defaults or sports_all,
-            key=f"act_sports_{v}",
-        )
-        if top3.button("Réinitialiser", key=f"act_reset_{v}", use_container_width=True):
-            st.session_state["act_filter_v"] = v + 1
-            st.rerun(scope="fragment")
+        defaults = [
+            s for s in sports_all if s.replace("_", "") in {d.replace("_", "") for d in _DEFAULT_SPORTS}
+        ]
 
-        with st.expander("Filtres métriques avancés", expanded=False):
+        query = st.text_input(
+            "Rechercher par nom",
+            key=f"act_q_{v}",
+            placeholder="Rechercher une sortie (ex: Belledonne, VMA)...",
+            label_visibility="collapsed",
+        )
+
+        with st.expander("Filtres (sports & métriques)", expanded=False):
+            f1, f2 = st.columns([4, 1])
+            selected_sports = f1.multiselect(
+                "Types d'activités",
+                options=sports_all,
+                default=defaults or sports_all,
+                key=f"act_sports_{v}",
+            )
+            if f2.button("Réinitialiser", key=f"act_reset_{v}", use_container_width=True):
+                st.session_state["act_filter_v"] = v + 1
+                st.rerun(scope="fragment")
+
             c1, c2, c3 = st.columns(3)
             dist_r = _metric_slider(c1, "Distance (km)", full_df["distanceKm"], step=0.5, key=f"f_d_{v}")
             asc_r = _metric_slider(c2, "D+ (m)", full_df["ascentM"], step=10.0, key=f"f_a_{v}")
@@ -107,27 +123,37 @@ def render_activities_page(api: Any) -> None:
 
         for month, grp in visible.groupby("_month", sort=False):
             st.markdown(f"#### {month}")
-            cols = st.columns(3)
-            for idx, row in enumerate(grp.itertuples(index=False)):
-                with cols[idx % 3]:
-                    with st.container(border=True):
-                        date_lbl = row.startTimeUtc.strftime("%d/%m/%Y") if pd.notna(row.startTimeUtc) else "—"
-                        st.markdown(f"**{row.name or 'Activité'}**")
-                        st.caption(f"{row.sportType} · {date_lbl}")
-                        dur = (
-                            row.movingSec if (pd.notna(row.movingSec) and row.movingSec > 0) else (row.elapsedSec or 0)
-                        )
-                        st.write(
-                            f"{fmt_km(row.distanceKm or 0)} · {fmt_m(row.ascentM or 0)} · {format_duration(int(dur))}"
-                        )
-                        b_open, b_rec = st.columns(2)
-                        if b_open.button("Ouvrir", key=f"open_{row.activityId}", use_container_width=True):
-                            st.session_state["selected_activity_id"] = str(row.activityId)
-                            st.session_state["activity_detail_id"] = str(row.activityId)
-                            st.switch_page(st.session_state["_page_map"]["activity_detail"])
-                        if b_rec.button("Recalculer", key=f"rec_{row.activityId}", use_container_width=True):
-                            MetricsEngine(api).recompute_for_activities([str(row.activityId)], athlete_id=athlete_id)
-                            st.toast("Métriques recalculées.")
+            rows = list(grp.itertuples(index=False))
+            # Row-by-row grid preserves exact chronological order when columns stack on mobile
+            for row_start in range(0, len(rows), 3):
+                chunk = rows[row_start : row_start + 3]
+                cols = st.columns(3)
+                for col, row in zip(cols, chunk):
+                    with col:
+                        with st.container(border=True):
+                            date_lbl = (
+                                row.startTimeUtc.strftime("%d/%m/%Y") if pd.notna(row.startTimeUtc) else "—"
+                            )
+                            st.markdown(f"**{row.name or 'Activité'}**")
+                            st.caption(f"{row.sportType} · {date_lbl}")
+                            dur = (
+                                row.movingSec
+                                if (pd.notna(row.movingSec) and row.movingSec > 0)
+                                else (row.elapsedSec or 0)
+                            )
+                            st.write(
+                                f"{fmt_km(row.distanceKm or 0)} · {fmt_m(row.ascentM or 0)} · "
+                                f"{format_duration(int(dur))}"
+                            )
+                            if st.button(
+                                "Ouvrir",
+                                key=f"open_{row.activityId}",
+                                type="primary",
+                                use_container_width=True,
+                            ):
+                                st.session_state["selected_activity_id"] = str(row.activityId)
+                                st.session_state["activity_detail_id"] = str(row.activityId)
+                                st.switch_page(st.session_state["_page_map"]["activity_detail"])
 
         if len(filtered) > page_size:
             if st.button("Charger plus", use_container_width=True):

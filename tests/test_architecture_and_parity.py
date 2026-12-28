@@ -440,3 +440,27 @@ def test_fast_parallel_rebuild_parity_and_latency_budget(tmp_path: Path) -> None
         assert single_ms < 1_000.0, f"Single-activity recompute regressed (cascade?): {single_ms:.1f} ms"
     finally:
         store.close()
+
+
+def test_mobile_echarts_options_prevent_touch_traps() -> None:
+    """ECharts options must confine tooltips, contain labels, and avoid inside touch scroll-traps."""
+    from core.ui.echarts import base_option, dual_axis_chart_option
+
+    opt = base_option(title="Mobile check", zoom=True)
+    assert opt["tooltip"]["confine"] is True
+    assert opt["grid"]["containLabel"] is True
+    zoom_types = {z["type"] for z in opt.get("dataZoom", [])}
+    assert "inside" not in zoom_types
+    assert "slider" in zoom_types
+
+    dual = dual_axis_chart_option(
+        pd.DataFrame({"date": ["2026-01-01"], "a": [1.0], "b": [2.0]}),
+        x_col="date",
+        left_series=[("a", "A", "bar")],
+        right_series=[("b", "B", "line")],
+        title="Dual mobile check",
+        zoom=True,
+    )
+    assert dual["tooltip"]["confine"] is True
+    assert dual["grid"]["containLabel"] is True
+    assert "inside" not in {z["type"] for z in dual.get("dataZoom", [])}

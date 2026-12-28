@@ -6,13 +6,13 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-from typing import Any, Dict, List, Optional, TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 import pandas as pd
 import streamlit as st
 
 from services.planner_presenter import build_card_view_model, build_empty_state_placeholder
-from utils.formatting import format_week_duration, fmt_decimal, fmt_m
+from utils.formatting import fmt_decimal, fmt_m, format_week_duration
 from utils.helpers import default_template_title
 
 if TYPE_CHECKING:
@@ -50,13 +50,25 @@ def render_week_view(
             date_key = str(rec.get("date"))
             records_by_day.setdefault(date_key, []).append(rec)
 
-        cols = st.columns([1, 1, 1, 1, 1, 1, 1])
+        view_mode = st.segmented_control(
+            "Affichage semaine",
+            options=["Grille 7j", "Liste compacte"],
+            default="Grille 7j",
+            selection_mode="single",
+            key="planner_week_view_mode",
+            label_visibility="collapsed",
+        )
+        compact_list = view_mode == "Liste compacte"
+        cols = None if compact_list else st.columns([1, 1, 1, 1, 1, 1, 1])
         for i in range(7):
             day = week_start.date() + dt.timedelta(days=i)
             day_key = str(day)
-            with cols[i]:
-                st.markdown(f"**{day.strftime('%a')}**\n\n{day}")
-                day_items = records_by_day.get(day_key, [])
+            day_items = records_by_day.get(day_key, [])
+            if compact_list and not day_items:
+                continue
+            container = st.container(border=True) if compact_list else cols[i]
+            with container:
+                st.markdown(f"**{day.strftime('%a')} {day.strftime('%d/%m')}**")
                 if day_items:
                     for record in day_items:
                         sid = record.get("plannedSessionId")
