@@ -225,6 +225,7 @@ def scatter_chart_option(
     x_name: str = "",
     y_name: str = "",
     max_points: int = 1200,
+    colors: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Build a numeric XY scatter chart (optionally colored by group_col)."""
     opt = base_option(title=title, x_name=x_name, y_name=y_name, zoom=True, legend=bool(group_col))
@@ -239,9 +240,10 @@ def scatter_chart_option(
     if len(clean) > max_points:
         clean = clean.sample(n=max_points, random_state=42)
 
+    palette = list(colors) if colors else PALETTE
     if group_col and group_col in clean.columns:
         for i, (grp, sub) in enumerate(clean.groupby(group_col, dropna=False)):
-            color = SPORT_COLORS.get(str(grp), PALETTE[i % len(PALETTE)])
+            color = SPORT_COLORS.get(str(grp).upper(), palette[i % len(palette)])
             pts = [[_clean_val(x), _clean_val(y)] for x, y in zip(sub[x_col].tolist(), sub[y_col].tolist())]
             opt["series"].append(
                 {

@@ -14,6 +14,7 @@ import pandas as pd
 import pydeck as pdk
 import streamlit as st
 
+from core.ingestion.metadata import ActivityMetadataService
 from core.metrics import MetricsEngine
 from core.ui.components import render_back_button, render_kpi_row, render_slot_tabs
 from core.ui.echarts import render_echarts
@@ -83,9 +84,63 @@ def render_activity_detail_page(api: Any) -> None:
         return
 
     ts_df = api.store.read_activity_dataset("timeseries", activity_id)
+    metadata_svc = ActivityMetadataService(api.store)
     st.title(detail.title or f"Activité {activity_id}")
     date_label = detail.start_time.strftime("%d/%m/%Y %H:%M") if detail.start_time is not None else ""
     st.caption(" · ".join(p for p in [sport_type, date_label, f"ID `{activity_id}`"] if p))
+    if detail.description:
+        st.markdown(detail.description)
+
+    # Propose remote Garmin title/description updates without overwriting local edits
+    pending_prop = metadata_svc.get_pending_proposal(activity_id)
+    if pending_prop is not None:
+        with st.container(border=True):
+            st.warning(f"Modification détectée sur **{pending_prop.source.capitalize()}** pour cette activité :")
+            if pending_prop.proposed_name is not None:
+                st.markdown(
+                    f"- **Titre actuel** : {pending_prop.current_name or '—'}  \n"
+                    f"- **Nouveau titre ({pending_prop.source})** : **{pending_prop.proposed_name}**"
+                )
+            if pending_prop.proposed_description is not None:
+                st.markdown(
+                    f"- **Description actuelle** : {pending_prop.current_description or '—'}  \n"
+                    f"- **Nouvelle description ({pending_prop.source})** : {pending_prop.proposed_description}"
+                )
+            p_acc, p_keep = st.columns(2)
+            if p_acc.button(
+                "✅ Appliquer la modif distante",
+                key=f"prop_acc_{activity_id}",
+                type="primary",
+                use_container_width=True,
+            ):
+                metadata_svc.accept_proposal(activity_id)
+                st.toast("Titre / description mis à jour depuis la source distante.")
+                st.rerun()
+            if p_keep.button(
+                "❌ Garder ma version",
+                key=f"prop_keep_{activity_id}",
+                use_container_width=True,
+            ):
+                metadata_svc.dismiss_proposal(activity_id)
+                st.toast("Version locale conservée.")
+                st.rerun()
+
+    with st.expander("✏️ Modifier titre & description", expanded=False):
+        with st.form(f"edit_meta_form_{activity_id}"):
+            new_title = st.text_input("Titre", value=detail.title or "")
+            new_desc = st.text_area("Description", value=detail.description or "", height=100)
+            if st.form_submit_button("Enregistrer", type="primary", use_container_width=True):
+                try:
+                    metadata_svc.save_local_edit(
+                        activity_id,
+                        title=new_title,
+                        description=new_desc,
+                        raw_detail=detail.raw_detail,
+                    )
+                    st.success("Titre et description enregistrés (protégés lors des prochaines synchros).")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Impossible d'enregistrer : {exc}")
 
     s = detail.summary
     render_kpi_row(

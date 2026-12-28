@@ -21,6 +21,7 @@ from garminconnect import Garmin
 
 from core.ingestion.dedup import ActivityMatchIndex
 from core.ingestion.merge import merge_activity_row_updates
+from core.ingestion.metadata import ActivityMetadataService
 from persistence.csv_storage import CsvStorage
 from persistence.repositories import ActivitiesRepo
 from services.metrics_service import MetricsComputationService
@@ -233,9 +234,11 @@ class GarminImportService:
         cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
         existing_ids = self._existing_activity_ids()
         match_index = ActivityMatchIndex(self.activities.list(athleteId=athlete_id))
+        metadata_svc = ActivityMetadataService(self.storage)
         imported_ids: list[str] = []
         merged_ids: list[str] = []
         duplicate_ids: list[str] = []
+        remote_proposal_ids: list[str] = []
         imported_with_timeseries: list[str] = []
         invalid_date_count = 0
         offset = 0
@@ -259,11 +262,25 @@ class GarminImportService:
                     continue
 
                 activity_id = self._activity_id(summary)
-                if not activity_id or activity_id in existing_ids:
+                if not activity_id:
+                    continue
+
+                summary_norm = self._normalize_activity(summary)
+                if activity_id in existing_ids:
+                    existing_row = self.activities.get(activity_id) or {}
+                    raw_detail = self._load_raw_activity(activity_id)
+                    if metadata_svc.reconcile_remote_metadata(
+                        activity_id,
+                        remote_name=str(summary_norm.get("name") or ""),
+                        remote_description=str(summary_norm.get("description") or ""),
+                        source=GARMIN_PROVIDER,
+                        current_row=existing_row,
+                        raw_detail=raw_detail,
+                    ):
+                        remote_proposal_ids.append(activity_id)
                     continue
 
                 # Cross-provider duplicate guard (e.g., workout already imported from Strava)
-                summary_norm = self._normalize_activity(summary)
                 summary_row = self._map_activity_row(
                     summary_norm,
                     athlete_id,
@@ -277,9 +294,19 @@ class GarminImportService:
                 if dup_id is not None and dup_id != activity_id:
                     duplicate_ids.append(activity_id)
                     existing_row = self.activities.get(dup_id) or {}
+                    if metadata_svc.reconcile_remote_metadata(
+                        dup_id,
+                        remote_name=str(summary_norm.get("name") or ""),
+                        remote_description=str(summary_norm.get("description") or ""),
+                        source=GARMIN_PROVIDER,
+                        current_row=existing_row,
+                    ):
+                        remote_proposal_ids.append(dup_id)
                     updates = merge_activity_row_updates(existing_row, summary_row)
                     updates.pop("source", None)
                     updates.pop("rawJsonPath", None)
+                    updates.pop("name", None)
+                    updates.pop("description", None)
                     if not self._timeseries_exists(dup_id):
                         try:
                             provider_details = client.get_activity_details(activity_id)
@@ -317,6 +344,12 @@ class GarminImportService:
                     raw_path,
                 )
                 self.activities.create(new_row)
+                metadata_svc.record_remote_baseline(
+                    activity_id,
+                    remote_name=str(normalized.get("name") or ""),
+                    remote_description=str(normalized.get("description") or ""),
+                    source=GARMIN_PROVIDER,
+                )
                 existing_ids.add(activity_id)
                 match_index.add(new_row)
                 imported_ids.append(activity_id)
@@ -331,16 +364,19 @@ class GarminImportService:
         if touched_ids:
             MetricsComputationService(self.storage, config=self.config).recompute_for_activities(touched_ids)
 
+        unique_proposals = list(dict.fromkeys(remote_proposal_ids))
         self.last_sync_stats = {
             "days": days,
             "downloaded_count": len(imported_ids),
             "merged_count": len(merged_ids),
             "duplicates_skipped": len(duplicate_ids),
+            "remote_proposals_count": len(unique_proposals),
             "timeseries_count": len(imported_with_timeseries),
             "invalid_date_count": invalid_date_count,
             "downloaded_ids": imported_ids,
             "merged_ids": merged_ids,
             "duplicate_ids": duplicate_ids,
+            "remote_proposal_ids": unique_proposals,
         }
         return imported_ids
 
@@ -511,6 +547,16 @@ class GarminImportService:
         if activities_df.empty or "activityId" not in activities_df.columns:
             return set()
         return set(activities_df["activityId"].dropna().astype(str))
+
+    def _load_raw_activity(self, activity_id: str) -> dict[str, Any] | None:
+        path = self.config.data_dir / "raw" / GARMIN_PROVIDER / f"{activity_id}.json"
+        if not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
 
     def _save_raw_activity(
         self,
@@ -709,10 +755,12 @@ class GarminImportService:
         average_hr = cls._first_number(activity, "averageHR", "averageHeartRate", "average_heartrate")
         max_hr = cls._first_number(activity, "maxHR", "maxHeartRate", "max_heartrate")
         name = activity.get("activityName") or activity.get("name") or ""
+        description = activity.get("description") or ""
 
         return {
             "id": cls._activity_id(activity),
             "name": str(name),
+            "description": str(description),
             "sport_type": normalized_sport,
             "start_date": gmt_start,
             "start_date_local": local_start,
@@ -771,6 +819,7 @@ class GarminImportService:
             "source": GARMIN_PROVIDER,
             "sportType": activity.get("sport_type", ""),
             "name": activity.get("name", ""),
+            "description": activity.get("description", ""),
             "startTime": activity.get("start_date_local") or activity.get("start_date"),
             "distanceKm": float(distance_m) / 1000 if distance_m is not None else None,
             "elapsedSec": activity.get("elapsed_time"),

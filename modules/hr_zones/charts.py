@@ -2,24 +2,39 @@
 SPDX-License-Identifier: GPL-3.0-or-later
 
 Apache ECharts visualizations for HR Zones (GMM zones, border evolution, time in zones).
+Each zone Z1..Z5 receives a distinct semantic color (blue -> emerald -> amber -> orange -> rose).
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict
+import re
+from typing import Any, Dict, List
 
 import pandas as pd
 
-from core.ui.echarts import PALETTE, bar_chart_option, base_option, line_chart_option
+from core.ui.echarts import bar_chart_option, base_option, line_chart_option
 
-ZONE_COLORS = ["#38BDF8", "#10B981", "#FBBF24", "#F97316", "#FB7185"]
+# Distinct semantic progression from easy (Z1) to maximal (Z5)
+ZONE_COLORS: List[str] = ["#38BDF8", "#10B981", "#FBBF24", "#F97316", "#FB7185", "#A78BFA"]
+
+
+def _zone_color(label: Any, fallback_idx: int) -> str:
+    """Resolve a deterministic color for zone label/index (Z1 -> blue .. Z5 -> rose)."""
+    m = re.search(r"(\d+)", str(label or ""))
+    if m:
+        z_num = max(1, int(m.group(1)))
+        return ZONE_COLORS[(z_num - 1) % len(ZONE_COLORS)]
+    return ZONE_COLORS[fallback_idx % len(ZONE_COLORS)]
 
 
 def build_activity_zones_option(zones_df: pd.DataFrame) -> Dict[str, Any]:
-    """Bar chart of time spent per HR zone for a single activity."""
+    """Bar chart of time spent per HR zone for a single activity (distinct color per zone)."""
     if zones_df.empty:
         return base_option(title="Zones HR (GMM)")
     df = zones_df.copy()
+    if "zone" in df.columns:
+        df["_sort_z"] = pd.to_numeric(df["zone"], errors="coerce")
+        df = df.sort_values("_sort_z", na_position="last").reset_index(drop=True)
     if "zone_label" in df.columns:
         z_col = "zone_label"
     elif "zone" in df.columns:
@@ -36,18 +51,33 @@ def build_activity_zones_option(zones_df: pd.DataFrame) -> Dict[str, Any]:
     if t_col in {"time_seconds", "timeSec", "seconds"}:
         df["_minutes"] = pd.to_numeric(df[t_col], errors="coerce").fillna(0.0) / 60.0
         t_col = "_minutes"
-    return bar_chart_option(
-        df,
-        x_col=z_col,
-        y_cols=[(t_col, "Minutes")],
-        title="Temps par zone HR (GMM)",
-        y_name="min",
-        colors=[PALETTE[0]],
-    )
+
+    labels = [str(v) for v in df[z_col].tolist()]
+    values = pd.to_numeric(df[t_col], errors="coerce").fillna(0.0).tolist()
+    opt = base_option(title="Temps par zone HR (GMM)", y_name="min", zoom=False, legend=False)
+    opt["xAxis"]["data"] = labels
+    opt["series"] = [
+        {
+            "name": "Minutes",
+            "type": "bar",
+            "barMaxWidth": 44,
+            "data": [
+                {
+                    "value": round(float(val), 2),
+                    "itemStyle": {
+                        "color": _zone_color(lbl, idx),
+                        "borderRadius": [4, 4, 0, 0],
+                    },
+                }
+                for idx, (lbl, val) in enumerate(zip(labels, values))
+            ],
+        }
+    ]
+    return opt
 
 
 def build_zone_borders_evolution_option(borders_df: pd.DataFrame) -> Dict[str, Any]:
-    """Line chart of HR zone borders over time."""
+    """Line chart of HR zone borders over time (distinct color per threshold)."""
     if borders_df.empty:
         return base_option(title="Évolution des frontières de zones HR")
     df = borders_df.copy()
@@ -68,19 +98,20 @@ def build_zone_borders_evolution_option(borders_df: pd.DataFrame) -> Dict[str, A
             for c in df.columns
             if c != x_col and any(tok in c.lower() for tok in ("z1", "z2", "z3", "z4", "z5", "border"))
         ][:5]
+    colors = [_zone_color(lbl, idx) for idx, (_, lbl) in enumerate(y_cols)]
     return line_chart_option(
         df.sort_values(x_col),
         x_col=x_col,
         y_cols=y_cols,
         title="Évolution des frontières de zones HR",
         y_name="bpm",
-        colors=ZONE_COLORS,
+        colors=colors,
         zoom=True,
     )
 
 
 def build_weekly_zones_stacked_option(weekly_zones_df: pd.DataFrame) -> Dict[str, Any]:
-    """Stacked bar chart of weekly time spent per HR zone."""
+    """Stacked bar chart of weekly time spent per HR zone (distinct color per zone)."""
     if weekly_zones_df.empty:
         return base_option(title="Temps hebdomadaire par zone HR")
     df = weekly_zones_df.copy()
@@ -98,6 +129,7 @@ def build_weekly_zones_stacked_option(weekly_zones_df: pd.DataFrame) -> Dict[str
             .sort_values(x_col)
         )
         zone_cols = sorted([c for c in piv.columns if c != x_col])
+        colors = [_zone_color(c, idx) for idx, c in enumerate(zone_cols)]
         return bar_chart_option(
             piv,
             x_col=x_col,
@@ -105,7 +137,7 @@ def build_weekly_zones_stacked_option(weekly_zones_df: pd.DataFrame) -> Dict[str
             title="Temps hebdomadaire par zone HR",
             y_name="min",
             stacked=True,
-            colors=ZONE_COLORS,
+            colors=colors,
             zoom=len(piv) > 16,
         )
 
@@ -113,6 +145,7 @@ def build_weekly_zones_stacked_option(weekly_zones_df: pd.DataFrame) -> Dict[str
     zone_cols = [c for c in zone_cols if c != x_col][:5]
     if not zone_cols:
         return base_option(title="Temps hebdomadaire par zone HR")
+    colors = [_zone_color(c, idx) for idx, c in enumerate(zone_cols)]
     return bar_chart_option(
         df.sort_values(x_col),
         x_col=x_col,
@@ -120,6 +153,6 @@ def build_weekly_zones_stacked_option(weekly_zones_df: pd.DataFrame) -> Dict[str
         title="Temps passé dans chaque zone HR",
         y_name="min",
         stacked=True,
-        colors=ZONE_COLORS,
+        colors=colors,
         zoom=len(df) > 16,
     )

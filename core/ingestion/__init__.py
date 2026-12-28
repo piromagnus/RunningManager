@@ -19,12 +19,18 @@ from core.ingestion.merge import (
     merge_fill_empty,
     raw_needs_enrichment,
 )
+from core.ingestion.metadata import (
+    ActivityMetadataService,
+    PendingMetadataProposal,
+)
 from core.ingestion.track_parser import TIMESERIES_COLUMNS, parse_strava_track_file
 
 parse_activity_track_file = parse_strava_track_file
 
 __all__ = [
     "ActivityMatchIndex",
+    "ActivityMetadataService",
+    "PendingMetadataProposal",
     "TIMESERIES_COLUMNS",
     "apply_row_updates_inplace",
     "canonical_sport_family",

@@ -98,6 +98,7 @@ class ActivitiesRepo(BaseRepo):
                 "source",
                 "sportType",
                 "name",
+                "description",
                 "startTime",
                 "distanceKm",
                 "elapsedSec",

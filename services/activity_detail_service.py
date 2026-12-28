@@ -11,6 +11,7 @@ from typing import Dict, List, Optional
 
 import pandas as pd
 
+from core.ingestion.metadata import ActivityMetadataStateRepo
 from persistence.csv_storage import CsvStorage
 from persistence.repositories import (
     ActivitiesMetricsRepo,
@@ -132,6 +133,7 @@ class ActivityDetailService:
         self.links = LinksRepo(storage)
         self.planned_sessions = PlannedSessionsRepo(storage)
         self.planned_metrics = PlannedMetricsRepo(storage)
+        self.metadata_state = ActivityMetadataStateRepo(storage)
         self.timeseries = timeseries_service or TimeseriesService(config)
 
     def get_detail(self, athlete_id: Optional[str], activity_id: str) -> ActivityDetail:
@@ -156,8 +158,9 @@ class ActivityDetailService:
             planned_metrics_row = self._planned_metrics_row(planned_session_id, resolved_athlete_id)
 
         raw_detail = self._load_raw_detail(activity.get("rawJsonPath"))
-        title = self._resolve_title(activity, raw_detail)
-        description = self._resolve_description(raw_detail)
+        meta_state = self.metadata_state.get(str(activity_id))
+        title = self._resolve_title(activity, raw_detail, meta_state=meta_state)
+        description = self._resolve_description(activity, raw_detail, meta_state=meta_state)
         start_time = parse_timestamp(activity.get("startTime"))
 
         summary = ActivitySummary(
@@ -245,21 +248,56 @@ class ActivityDetailService:
             return None
 
     @staticmethod
-    def _resolve_title(activity: Dict[str, object], raw_detail: Optional[Dict[str, object]]) -> str:
+    def _clean_text(value: object) -> str:
+        if value is None or (isinstance(value, float) and pd.isna(value)):
+            return ""
+        cleaned = str(value).strip()
+        return "" if cleaned.lower() == "nan" else cleaned
+
+    @staticmethod
+    def _is_true_flag(value: object) -> bool:
+        if isinstance(value, bool):
+            return value
+        return str(value or "").strip().lower() in {"true", "1", "yes"}
+
+    @classmethod
+    def _resolve_title(
+        cls,
+        activity: Dict[str, object],
+        raw_detail: Optional[Dict[str, object]],
+        meta_state: Optional[Dict[str, object]] = None,
+    ) -> str:
+        act_name = cls._clean_text(activity.get("name"))
+        prefer_local = bool(meta_state) or cls._is_true_flag(
+            (meta_state or {}).get("localNameEdited")
+        )
+        if prefer_local and act_name:
+            return act_name
         if raw_detail and raw_detail.get("name"):
             return str(raw_detail["name"])
-        if activity.get("name"):
-            return str(activity["name"])
+        if act_name:
+            return act_name
         source = activity.get("source") or "Activité"
         activity_id = activity.get("activityId") or ""
         return f"{source} {activity_id}".strip()
 
-    @staticmethod
-    def _resolve_description(raw_detail: Optional[Dict[str, object]]) -> str:
-        if not raw_detail:
-            return ""
-        description = raw_detail.get("description") or raw_detail.get("private_note")
-        return str(description or "")
+    @classmethod
+    def _resolve_description(
+        cls,
+        activity: Dict[str, object],
+        raw_detail: Optional[Dict[str, object]],
+        meta_state: Optional[Dict[str, object]] = None,
+    ) -> str:
+        act_desc = cls._clean_text(activity.get("description"))
+        if cls._is_true_flag((meta_state or {}).get("localDescriptionEdited")):
+            return act_desc
+        if meta_state and act_desc:
+            return act_desc
+        if raw_detail:
+            description = raw_detail.get("description") or raw_detail.get("private_note")
+            if description:
+                return str(description)
+        return act_desc
 
     def _build_comparison(
         self,

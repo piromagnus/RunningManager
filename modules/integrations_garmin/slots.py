@@ -12,6 +12,7 @@ from typing import Any, Dict
 import streamlit as st
 
 from core.events import ActivitiesImported
+from core.ingestion.metadata import ActivityMetadataService
 from services.garmin_archive_service import GarminArchiveService
 from services.garmin_import_api import GarminImportService
 
@@ -135,6 +136,7 @@ def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
                         imported = api_svc.sync_last_n_days(athlete_id, int(days))
                     stats = api_svc.last_sync_stats or {}
                     dups = int(stats.get("duplicates_skipped", 0))
+                    props = int(stats.get("remote_proposals_count", 0))
                     if imported:
                         api.events.publish(
                             ActivitiesImported(
@@ -143,9 +145,19 @@ def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
                                 source="garmin_api",
                             )
                         )
-                        extra = f" ({dups} doublon(s) Strava évité(s))" if dups else ""
+                        parts = []
+                        if dups:
+                            parts.append(f"{dups} doublon(s) Strava évité(s)")
+                        if props:
+                            parts.append(f"{props} modification(s) titre/description détectée(s)")
+                        extra = f" ({', '.join(parts)})" if parts else ""
                         st.success(f"{len(imported)} activité(s) Garmin synchronisée(s){extra}.")
                         st.cache_data.clear()
+                    elif props:
+                        st.warning(
+                            f"Aucune nouvelle activité, mais {props} modification(s) de titre/description "
+                            "détectée(s) sur Garmin ci-dessous."
+                        )
                     elif dups:
                         st.info(f"Aucune nouvelle activité ({dups} doublon(s) déjà présent(s) via Strava).")
                     else:
@@ -157,6 +169,39 @@ def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
                 st.session_state.pop(_MFA_STATE_KEY, None)
                 st.toast("Session Garmin déconnectée.")
                 st.rerun()
+
+            meta_svc = ActivityMetadataService(api.store)
+            pending_list = meta_svc.list_pending_proposals(athlete_id)
+            if pending_list:
+                st.markdown(f"##### 🔔 Modifications Garmin proposées ({len(pending_list)})")
+                for prop in pending_list:
+                    with st.container(border=True):
+                        if prop.proposed_name is not None:
+                            st.markdown(
+                                f"**Activité `{prop.activity_id}`** — Titre : "
+                                f"« {prop.current_name or '—'} » → **{prop.proposed_name}**"
+                            )
+                        if prop.proposed_description is not None:
+                            st.markdown(
+                                f"**Description** : « {prop.current_description or '—'} » → "
+                                f"{prop.proposed_description}"
+                            )
+                        b_ok, b_no = st.columns(2)
+                        if b_ok.button(
+                            "✅ Appliquer",
+                            key=f"garmin_prop_ok_{prop.activity_id}",
+                            type="primary",
+                            use_container_width=True,
+                        ):
+                            meta_svc.accept_proposal(prop.activity_id)
+                            st.rerun()
+                        if b_no.button(
+                            "❌ Garder ma version",
+                            key=f"garmin_prop_no_{prop.activity_id}",
+                            use_container_width=True,
+                        ):
+                            meta_svc.dismiss_proposal(prop.activity_id)
+                            st.rerun()
 
     st.divider()
     st.markdown("#### Archive Garmin (ZIP)")

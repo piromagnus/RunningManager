@@ -277,3 +277,172 @@ def test_bug6_partial_null_start_time_utc_healed_by_feed_query(tmp_path: Path) -
         assert feed["startTimeUtc"].isna().sum() == 0
     finally:
         store.close()
+
+
+def test_bug7_hr_zones_and_speed_profile_charts_use_distinct_colors_and_real_parquet_schemas() -> None:
+    """Bug 7: HR Zones bar chart and Speed Profile charts must never render monochrome orange
+    and must support the actual Parquet schemas (`windowSec`/`maxSpeedEqKmh`, `speedeq_smooth`)."""
+    from modules.hr_zones.charts import build_activity_zones_option
+    from modules.speed_profile.charts import build_hr_vs_speed_option, build_speed_profile_curve_option
+
+    # 1. HR Zones bar chart: each zone Z1..Z5 gets its own distinct bar color
+    zones_df = pd.DataFrame(
+        [
+            {"zone": 1, "zone_label": "Z1", "time_seconds": 300.0},
+            {"zone": 2, "zone_label": "Z2", "time_seconds": 600.0},
+            {"zone": 3, "zone_label": "Z3", "time_seconds": 900.0},
+            {"zone": 4, "zone_label": "Z4", "time_seconds": 450.0},
+            {"zone": 5, "zone_label": "Z5", "time_seconds": 120.0},
+        ]
+    )
+    hz_opt = build_activity_zones_option(zones_df)
+    assert hz_opt["series"]
+    bar_colors = {
+        d["itemStyle"]["color"]
+        for d in hz_opt["series"][0]["data"]
+        if isinstance(d, dict) and isinstance(d.get("itemStyle"), dict)
+    }
+    assert len(bar_colors) == 5, f"Expected 5 distinct HR zone bar colors, got {bar_colors}"
+
+    # 2. Speed Profile curve with real speed_profil.parquet columns
+    prof_df = pd.DataFrame(
+        [
+            {"windowSec": 5, "maxSpeedKmh": 16.2, "maxSpeedEqKmh": 19.4},
+            {"windowSec": 60, "maxSpeedKmh": 14.5, "maxSpeedEqKmh": 17.1},
+            {"windowSec": 600, "maxSpeedKmh": 12.8, "maxSpeedEqKmh": 14.9},
+        ]
+    )
+    sp_opt = build_speed_profile_curve_option(prof_df)
+    assert len(sp_opt["series"]) == 2
+    curve_colors = {s["lineStyle"]["color"] for s in sp_opt["series"]}
+    assert len(curve_colors) == 2
+    assert "#F97316" not in curve_colors
+
+    # 3. HR vs Speed scatter with real metrics_ts.parquet columns (`speedeq_smooth`, `cluster`)
+    mts_df = pd.DataFrame(
+        [
+            {"speedeq_smooth": 10.5, "speed_km_h": 10.0, "hr": 135.0, "cluster": 0.0},
+            {"speedeq_smooth": 12.2, "speed_km_h": 11.8, "hr": 155.0, "cluster": 1.0},
+            {"speedeq_smooth": 14.1, "speed_km_h": 13.7, "hr": 175.0, "cluster": 2.0},
+            {"speedeq_smooth": 4.0, "speed_km_h": 4.0, "hr": 90.0, "cluster": -1.0},
+        ]
+    )
+    sc_opt = build_hr_vs_speed_option(mts_df)
+    assert len(sc_opt["series"]) == 3
+    sc_colors = {s["itemStyle"]["color"] for s in sc_opt["series"]}
+    assert len(sc_colors) == 3
+
+    # 4. Fallback scatter without `cluster` or `sportType` still uses multi-color HR bands
+    raw_ts = pd.DataFrame(
+        {
+            "paceKmh": [9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0],
+            "hr": [120, 130, 140, 150, 160, 170, 180, 190],
+        }
+    )
+    raw_opt = build_hr_vs_speed_option(raw_ts)
+    assert len(raw_opt["series"]) >= 3
+    assert len({s["itemStyle"]["color"] for s in raw_opt["series"]}) >= 3
+
+
+def test_bug8_activity_title_description_local_edits_preserved_and_garmin_remote_changes_proposed(
+    tmp_path: Path,
+) -> None:
+    """Bug 8: local title/description edits survive Garmin resyncs untouched, while
+    actual remote Garmin changes generate explicit accept/dismiss proposals."""
+    from core.ingestion.metadata import ActivityMetadataService
+    from services.activity_detail_service import ActivityDetailService
+    from services.garmin_import_api import GarminImportService
+
+    cfg = _make_config(tmp_path)
+    store = DuckDBStore(base_dir=tmp_path)
+    try:
+        now_utc = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        remote_state = {"name": "Arzano Course à pied", "description": "Sortie initiale"}
+
+        class _FakeInner:
+            def dumps(self) -> str:
+                return json.dumps({"di_token": "a", "di_refresh_token": "b", "di_client_id": "c"})
+
+        class _FakeGarmin:
+            def __init__(self, **kw: Any) -> None:
+                self.client = _FakeInner()
+
+            def login(self, tokenstore: str | None = None) -> tuple[None, None]:
+                return (None, None)
+
+            def get_activities(self, start: int = 0, limit: int = 20, activitytype: str | None = None):
+                if start > 0:
+                    return []
+                return [
+                    {
+                        "activityId": 25513630557,
+                        "activityName": remote_state["name"],
+                        "description": remote_state["description"],
+                        "activityTypeDTO": {"typeKey": "running"},
+                        "startTimeGMT": now_utc.strftime("%Y-%m-%d %H:%M:%S"),
+                        "startTimeLocal": now_utc.strftime("%Y-%m-%d %H:%M:%S"),
+                        "distance": 10000.0,
+                        "duration": 3000.0,
+                        "movingDuration": 2980.0,
+                        "elevationGain": 100.0,
+                    }
+                ]
+
+            def get_activity(self, activity_id: str) -> dict[str, Any]:
+                return self.get_activities()[0]
+
+            def get_activity_details(self, activity_id: str) -> dict[str, Any]:
+                return {"metricDescriptors": [], "activityDetailMetrics": []}
+
+        garmin_svc = GarminImportService(storage=store, config=cfg, client_factory=lambda **kw: _FakeGarmin(**kw))
+        garmin_svc.connect("runner@example.com", "pw")
+
+        # 1. Initial sync imports activity and records remote baseline
+        assert garmin_svc.sync_last_n_days("ath-1", 14) == ["25513630557"]
+
+        # 2. User edits title & description in RunningManager
+        meta_svc = ActivityMetadataService(store)
+        meta_svc.save_local_edit(
+            "25513630557",
+            title="Sortie longue Arzano",
+            description="Très bonnes sensations en côte",
+        )
+        detail = ActivityDetailService(store, cfg).get_detail("ath-1", "25513630557")
+        assert detail.title == "Sortie longue Arzano"
+        assert detail.description == "Très bonnes sensations en côte"
+
+        # 3. Resync with UNCHANGED Garmin remote -> local edits preserved, 0 proposals
+        assert garmin_svc.sync_last_n_days("ath-1", 14) == []
+        assert garmin_svc.last_sync_stats["remote_proposals_count"] == 0
+        assert meta_svc.get_pending_proposal("25513630557") is None
+        detail_after = ActivityDetailService(store, cfg).get_detail("ath-1", "25513630557")
+        assert detail_after.title == "Sortie longue Arzano"
+        assert detail_after.description == "Très bonnes sensations en côte"
+
+        # 4. Remote Garmin title & description CHANGE -> local still preserved, proposal queued!
+        remote_state["name"] = "Arzano Tempo Garmin"
+        remote_state["description"] = "Modifié sur Garmin Connect"
+        assert garmin_svc.sync_last_n_days("ath-1", 14) == []
+        assert garmin_svc.last_sync_stats["remote_proposals_count"] == 1
+        prop = meta_svc.get_pending_proposal("25513630557")
+        assert prop is not None
+        assert prop.proposed_name == "Arzano Tempo Garmin"
+        assert prop.proposed_description == "Modifié sur Garmin Connect"
+        assert ActivityDetailService(store, cfg).get_detail("ath-1", "25513630557").title == "Sortie longue Arzano"
+
+        # 5. Dismiss keeps local version and acknowledges remote change (next resync won't nag)
+        assert meta_svc.dismiss_proposal("25513630557") is True
+        assert meta_svc.get_pending_proposal("25513630557") is None
+        assert garmin_svc.sync_last_n_days("ath-1", 14) == []
+        assert garmin_svc.last_sync_stats["remote_proposals_count"] == 0
+
+        # 6. Another remote Garmin change -> accept applies Garmin's update cleanly
+        remote_state["name"] = "Arzano Compétition"
+        assert garmin_svc.sync_last_n_days("ath-1", 14) == []
+        assert meta_svc.accept_proposal("25513630557") is True
+        final_detail = ActivityDetailService(store, cfg).get_detail("ath-1", "25513630557")
+        assert final_detail.title == "Arzano Compétition"
+        assert final_detail.description == "Très bonnes sensations en côte"
+        assert meta_svc.get_pending_proposal("25513630557") is None
+    finally:
+        store.close()

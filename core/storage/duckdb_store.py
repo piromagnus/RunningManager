@@ -45,6 +45,7 @@ TABLE_FILE_MAP: Dict[str, str] = {
     "session_templates.csv": "session_templates",
     "races.csv": "races",
     "race-pacing-link.csv": "race_pacing_link",
+    "activity_metadata_state.csv": "activity_metadata_state",
 }
 
 REVERSE_TABLE_FILE_MAP: Dict[str, str] = {v: k for k, v in TABLE_FILE_MAP.items()}
