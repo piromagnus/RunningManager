@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from cryptography.fernet import Fernet
 
+from core.storage.duckdb_store import DuckDBStore
 from persistence.csv_storage import CsvStorage
 from services.garmin_import_api import GarminImportService
 from utils.config import Config
@@ -26,15 +27,32 @@ class _FakeGarth:
 
 
 class FakeGarmin:
-    def __init__(self, activities: list[dict[str, Any]], token_payload: str = "secret-garth-token") -> None:
+    def __init__(
+        self,
+        activities: list[dict[str, Any]],
+        token_payload: str = "secret-garth-token",
+        *,
+        require_mfa: bool = False,
+        full_name: str = "Pierre Test",
+    ) -> None:
         self.activities = activities
         self.login_args: list[str | None] = []
+        self.resume_args: list[tuple[Any, str]] = []
         self.activity_requests: list[str] = []
         self.started_at = dt.datetime.now(dt.timezone.utc)
         self.garth = _FakeGarth(token_payload)
+        self.require_mfa = require_mfa
+        self.full_name = full_name
 
-    def login(self, tokenstore: str | None = None) -> None:
+    def login(self, tokenstore: str | None = None) -> Any:
         self.login_args.append(tokenstore)
+        if tokenstore is None and self.require_mfa:
+            return ("needs_mfa", {"signin_params": "opaque-mfa-state"})
+        return (None, None)
+
+    def resume_login(self, client_state: dict[str, Any], mfa_code: str) -> Any:
+        self.resume_args.append((client_state, mfa_code))
+        return ("oauth1", "oauth2")
 
     def get_activities(self, start: int = 0, limit: int = 20, activitytype: str | None = None):
         return self.activities[start : start + limit]
@@ -117,18 +135,19 @@ def config(tmp_path: Path) -> Config:
         metrics_ts_dir=metrics_ts_dir,
         speed_profile_dir=speed_profile_dir,
         n_cluster=5,
-        garmin_email="garmin@example.com",
-        garmin_password="test-password",
+        garmin_email=None,
+        garmin_password=None,
         garmin_token_store=tmp_path / "garmin_tokens",
     )
 
 
 def test_sync_requires_encryption_key_and_reuses_encrypted_token(
-    tmp_path: Path, config: Config, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, config: Config
 ) -> None:
+    env_cfg = replace(config, garmin_email="garmin@example.com", garmin_password="test-password")
     no_key_service = GarminImportService(
         storage=CsvStorage(base_dir=tmp_path),
-        config=replace(config, encryption_key=None),
+        config=replace(env_cfg, encryption_key=None),
         client_factory=lambda **kwargs: FakeGarmin([]),
     )
     with pytest.raises(RuntimeError, match="ENCRYPTION_KEY"):
@@ -139,7 +158,7 @@ def test_sync_requires_encryption_key_and_reuses_encrypted_token(
     clients = iter([first_client, second_client])
     service = GarminImportService(
         storage=CsvStorage(base_dir=tmp_path),
-        config=config,
+        config=env_cfg,
         client_factory=lambda **kwargs: next(clients),
     )
 
@@ -148,3 +167,64 @@ def test_sync_requires_encryption_key_and_reuses_encrypted_token(
 
     assert service.sync_last_n_days("athlete-1", 14) == []
     assert second_client.login_args == ["garmin-oauth-secret-payload"]
+
+
+def test_ui_connect_mfa_sync_and_disconnect_without_env_credentials(
+    tmp_path: Path, config: Config
+) -> None:
+    """UI login works with no GARMIN_EMAIL/GARMIN_PASSWORD in .env, handles 2-step MFA,
+    writes timeseries to DuckDBStore, never stores passwords on disk, and disconnects cleanly."""
+    store = DuckDBStore(base_dir=tmp_path)
+    try:
+        # Step 1: UI login triggers MFA without any .env credentials
+        mfa_client = FakeGarmin([], token_payload="mfa-garth-session-token", require_mfa=True)
+        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+        sync_client = FakeGarmin(
+            [{"activityId": 987654321, "startTimeGMT": now_iso}],
+            token_payload="mfa-garth-session-token",
+        )
+        clients = iter([mfa_client, sync_client])
+        service = GarminImportService(
+            storage=store,
+            config=config,
+            client_factory=lambda **kwargs: next(clients),
+        )
+        assert not service.is_connected
+
+        res = service.connect("runner@example.com", "super-secret-pass", domain="garmin.com")
+        assert res.status == "needs_mfa"
+        assert res.mfa_state == {"signin_params": "opaque-mfa-state"}
+        assert not service.is_connected
+
+        # Step 2: Complete MFA -> encrypted token persisted, password never written to disk
+        done = service.complete_mfa(
+            res.client,
+            res.mfa_state,
+            "123456",
+            domain=res.domain,
+            account_hint=res.account_hint,
+        )
+        assert done.status == "connected"
+        assert mfa_client.resume_args == [({"signin_params": "opaque-mfa-state"}, "123456")]
+
+        raw_disk = (tmp_path / "garmin_tokens" / "garmin_tokens.enc").read_text(encoding="utf-8")
+        assert "super-secret-pass" not in raw_disk
+        assert "mfa-garth-session-token" not in raw_disk
+
+        info = service.connection_info()
+        assert info.connected is True
+        assert info.domain == "garmin.com"
+        assert info.display_name == "Pierre Test"
+
+        # Step 3: Sync using only encrypted token (no .env email/password) -> DuckDB timeseries stored
+        imported = service.sync_last_n_days("athlete-1", 14)
+        assert imported == ["987654321"]
+        assert sync_client.login_args == ["mfa-garth-session-token"]
+        ts_df = store.read_activity_dataset("timeseries", "987654321")
+        assert len(ts_df) == 2
+
+        # Step 4: Disconnect removes encrypted token cleanly
+        assert service.disconnect() is True
+        assert not service.is_connected
+    finally:
+        store.close()

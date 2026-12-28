@@ -1,7 +1,8 @@
 """Copyright (C) 2025 Pierre Marrec
 SPDX-License-Identifier: GPL-3.0-or-later
 
-Garmin integration slot (GDPR/FIT ZIP archive import + Fernet-encrypted API sync).
+Garmin integration slot (GDPR/FIT ZIP archive import + direct in-UI Garmin Connect
+login with 2-step MFA and Fernet-encrypted session tokens).
 """
 
 from __future__ import annotations
@@ -14,14 +15,120 @@ from core.events import ActivitiesImported
 from services.garmin_archive_service import GarminArchiveService
 from services.garmin_import_api import GarminImportService
 
+_MFA_STATE_KEY = "_garmin_pending_mfa"
+
+
+def _render_garmin_login_ui(api_svc: GarminImportService) -> None:
+    """Render direct Garmin Connect login (with optional 2-step MFA), no .env credentials needed."""
+    pending = st.session_state.get(_MFA_STATE_KEY)
+    if pending:
+        st.info("Garmin demande une validation MFA. Saisissez le code reçu (email / SMS / app).")
+        with st.form("mod_garmin_mfa_form", clear_on_submit=True):
+            code = st.text_input("Code MFA Garmin", type="password", key="mod_garmin_mfa_code")
+            c_ok, c_cancel = st.columns(2)
+            submitted = c_ok.form_submit_button("Valider le code MFA", type="primary", use_container_width=True)
+            cancelled = c_cancel.form_submit_button("Annuler", use_container_width=True)
+        if cancelled:
+            st.session_state.pop(_MFA_STATE_KEY, None)
+            st.rerun()
+        if submitted:
+            try:
+                with st.spinner("Validation MFA Garmin..."):
+                    api_svc.complete_mfa(
+                        pending["client"],
+                        pending["mfa_state"],
+                        code,
+                        domain=pending["domain"],
+                        account_hint=pending["account_hint"],
+                    )
+                st.session_state.pop(_MFA_STATE_KEY, None)
+                st.success("Compte Garmin Connect connecté (jeton chiffré enregistré).")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Validation MFA échouée : {exc}")
+        return
+
+    st.caption(
+        "Connectez-vous directement avec vos identifiants Garmin Connect. "
+        "Votre mot de passe n'est jamais enregistré : seul le jeton de session chiffré (Fernet) est conservé."
+    )
+    with st.form("mod_garmin_login_form", clear_on_submit=True):
+        email = st.text_input("Email Garmin Connect", placeholder="vous@exemple.com")
+        password = st.text_input("Mot de passe Garmin", type="password")
+        domain = st.selectbox("Domaine Garmin", ["garmin.com", "garmin.cn"], index=0)
+        submitted = st.form_submit_button("Se connecter à Garmin Connect", type="primary", use_container_width=True)
+
+    if submitted:
+        try:
+            with st.spinner("Connexion à Garmin Connect..."):
+                res = api_svc.connect(email=email, password=password, domain=domain)
+            if res.status == "needs_mfa":
+                st.session_state[_MFA_STATE_KEY] = {
+                    "client": res.client,
+                    "mfa_state": res.mfa_state,
+                    "domain": res.domain,
+                    "account_hint": res.account_hint,
+                }
+                st.rerun()
+            st.success("Compte Garmin Connect connecté (jeton chiffré enregistré).")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Connexion Garmin impossible : {exc}")
+
 
 def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
-    """Slot `settings.integrations`: Garmin archive ZIP import and API sync."""
+    """Slot `settings.integrations`: Garmin archive ZIP import and direct API sync."""
     athlete_id = ctx.get("athlete_id")
     if not athlete_id:
         st.warning("Ajoutez un athlète avant d'importer ou synchroniser Garmin.")
         return
 
+    st.markdown("#### Synchronisation API Garmin Connect")
+    api_svc = GarminImportService(storage=api.store, config=api.config)
+
+    if not api_svc.has_encryption_key:
+        st.warning(
+            "Définissez `ENCRYPTION_KEY` dans `.env` pour chiffrer le jeton de session Garmin en sécurité."
+        )
+    else:
+        conn = api_svc.connection_info()
+        if not conn.connected:
+            _render_garmin_login_ui(api_svc)
+        else:
+            who = conn.display_name or conn.account_hint or "Compte Garmin"
+            st.success(f"Connecté à Garmin Connect ({who} · `{conn.domain}`)")
+            c_days, c_sync, c_disc = st.columns([1.2, 2, 1.2])
+            days = c_days.number_input("Jours", 1, 365, 14, key="mod_garmin_days")
+            if c_sync.button(
+                f"Synchroniser {int(days)} jours Garmin",
+                type="primary",
+                key="mod_garmin_sync",
+                use_container_width=True,
+            ):
+                try:
+                    with st.spinner("Synchronisation Garmin..."):
+                        imported = api_svc.sync_last_n_days(athlete_id, int(days))
+                    if imported:
+                        api.events.publish(
+                            ActivitiesImported(
+                                athlete_id=athlete_id,
+                                activity_ids=tuple(imported),
+                                source="garmin_api",
+                            )
+                        )
+                        st.success(f"{len(imported)} activité(s) Garmin synchronisée(s).")
+                        st.cache_data.clear()
+                    else:
+                        st.info("Aucune nouvelle activité Garmin.")
+                except Exception as exc:
+                    st.error(f"La synchronisation Garmin a échoué : {exc}")
+            if c_disc.button("Déconnecter", key="mod_garmin_disconnect", use_container_width=True):
+                api_svc.disconnect()
+                st.session_state.pop(_MFA_STATE_KEY, None)
+                st.toast("Session Garmin déconnectée.")
+                st.rerun()
+
+    st.divider()
     st.markdown("#### Archive Garmin (ZIP)")
     st.caption("Importe un export GDPR Garmin Connect ou un ZIP de traces FIT/GPX/TCX sans doublons.")
     archive_file = st.file_uploader("ZIP d'archive Garmin", type=["zip"], key="mod_garmin_zip")
@@ -52,26 +159,3 @@ def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
             st.cache_data.clear()
         except Exception as exc:
             st.error(f"Import archive Garmin impossible : {exc}")
-
-    st.markdown("#### Synchronisation API Garmin Connect")
-    api_svc = GarminImportService(storage=api.store, config=api.config)
-    if not api_svc.is_ready or not api.config.encryption_key:
-        st.info("Renseignez GARMIN_EMAIL, GARMIN_PASSWORD et ENCRYPTION_KEY dans `.env` pour activer la sync API.")
-        return
-
-    c1, c2 = st.columns(2)
-    mfa = c1.text_input("Code MFA Garmin (optionnel)", type="password", key="mod_garmin_mfa")
-    days = c2.number_input("Jours à synchroniser", 1, 365, 14, key="mod_garmin_days")
-    if st.button(f"Synchroniser {int(days)} jours Garmin", type="primary", key="mod_garmin_sync"):
-        try:
-            with st.spinner("Synchronisation Garmin..."):
-                imported = api_svc.sync_last_n_days(athlete_id, int(days), mfa_code=mfa or None)
-            if imported:
-                api.events.publish(
-                    ActivitiesImported(athlete_id=athlete_id, activity_ids=tuple(imported), source="garmin_api")
-                )
-                st.success(f"{len(imported)} activité(s) Garmin synchronisée(s).")
-            else:
-                st.info("Aucune nouvelle activité Garmin.")
-        except Exception as exc:
-            st.error(f"La synchronisation Garmin a échoué : {exc}")
