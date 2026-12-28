@@ -253,6 +253,15 @@ class DuckDBStore:
     def write_table(self, table: str, df: pd.DataFrame) -> None:
         safe = _safe_sql_ident(table)
         clean = self._prepare_df_for_duckdb(df)
+        if safe == "activities" and not clean.empty and "startTime" in clean.columns:
+            from core.time import parse_timestamps_series
+
+            if "startTimeUtc" not in clean.columns:
+                clean["startTimeUtc"] = parse_timestamps_series(clean["startTime"])
+            else:
+                missing_utc = clean["startTimeUtc"].isna() & clean["startTime"].notna()
+                if missing_utc.any():
+                    clean["startTimeUtc"] = parse_timestamps_series(clean["startTime"])
         with self._cursor() as cur:
             if clean.empty and len(clean.columns) == 0:
                 cur.execute(f'DROP TABLE IF EXISTS "{safe}"')
@@ -754,22 +763,28 @@ class DuckDBStore:
             self.write_activity_dataset(name, aid, df)
             return
         assert name is not None
-        out_df = df.copy()
-        if name == "activities" and "startTime" in out_df.columns and "startTimeUtc" not in out_df.columns:
-            from core.time import parse_timestamps_series
-
-            out_df["startTimeUtc"] = parse_timestamps_series(out_df["startTime"])
-        self.write_table(name, out_df)
+        self.write_table(name, df)
 
     def append_row(self, relative: str | Path, row: Dict[str, Any], columns: Iterable[str]) -> None:
         df = self.read_csv(relative)
         cols = list(columns)
-        new_row_df = pd.DataFrame([row], columns=cols)
         if df.empty:
-            self.write_csv(relative, new_row_df)
-        else:
-            combined = pd.concat([df, new_row_df], ignore_index=True)
-            self.write_csv(relative, combined)
+            self.write_csv(relative, pd.DataFrame([row], columns=cols))
+            return
+        combined = df.copy()
+        for col in cols:
+            if col not in combined.columns:
+                combined[col] = pd.Series([None] * len(combined), index=combined.index, dtype="object")
+        idx = len(combined)
+        for col in combined.columns:
+            val = row.get(col, None)
+            if isinstance(val, str) and not (
+                pd.api.types.is_object_dtype(combined[col].dtype)
+                or pd.api.types.is_string_dtype(combined[col].dtype)
+            ):
+                combined[col] = combined[col].astype("object")
+            combined.at[idx, col] = val
+        self.write_csv(relative, combined)
 
     def upsert(self, relative: str | Path, key_cols: List[str], row: Dict[str, Any]) -> None:
         kind, name, aid = self._resolve_target(relative)

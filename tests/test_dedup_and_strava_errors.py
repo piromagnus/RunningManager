@@ -362,3 +362,57 @@ def test_garmin_api_and_archive_skip_existing_strava_activity_and_merge_missing_
         assert len(activities.list(athleteId="ath-1")) == 1
     finally:
         store.close()
+
+
+def test_appended_garmin_activities_populate_start_time_utc_and_sort_first(tmp_path: Path) -> None:
+    """Shift-left regression: appending a newer Garmin row onto an existing activities table
+    that already has startTimeUtc must compute startTimeUtc so the feed sorts it first."""
+    from modules.activities.service import FastActivityFeedService
+
+    store = DuckDBStore(base_dir=tmp_path)
+    try:
+        activities = ActivitiesRepo(store)
+        activities.create(
+            {
+                "activityId": "17528738922",
+                "athleteId": "ath-1",
+                "source": "strava",
+                "sportType": "Run",
+                "name": "Old Strava Feb",
+                "startTime": "2026-02-26T11:44:34Z",
+                "distanceKm": 8.9,
+                "elapsedSec": 2700,
+                "movingSec": 2700,
+                "ascentM": 10.0,
+                "hasTimeseries": False,
+            }
+        )
+        # Append a newer Garmin row (space-separated naive local timestamp, no startTimeUtc column)
+        activities.create(
+            {
+                "activityId": "25513630557",
+                "athleteId": "ath-1",
+                "source": "garmin",
+                "sportType": "RUN",
+                "name": "Recent Garmin Dec",
+                "startTime": "2026-12-26 17:56:31",
+                "distanceKm": 10.2,
+                "elapsedSec": 3100,
+                "movingSec": 3080,
+                "ascentM": 80.0,
+                "hasTimeseries": True,
+            }
+        )
+
+        # Verify persisted DuckDB table has ZERO NULL startTimeUtc rows
+        raw_df = store.read_table("activities")
+        assert raw_df["startTimeUtc"].isna().sum() == 0
+
+        # Verify FastActivityFeedService places Dec 2026 Garmin activity at index 0
+        feed_df = FastActivityFeedService(store).get_feed_df("ath-1")
+        assert list(feed_df["activityId"]) == ["25513630557", "17528738922"]
+        assert pd.notna(feed_df.iloc[0]["startTimeUtc"])
+        assert feed_df.iloc[0]["startTimeUtc"].year == 2026
+        assert feed_df.iloc[0]["startTimeUtc"].month == 12
+    finally:
+        store.close()

@@ -116,9 +116,11 @@ class FastActivityFeedService:
         df = self.store.query_df(sql, [str(athlete_id)])
         if df.empty:
             return df
-        if df["startTimeUtc"].isna().all() and "startTime" in df.columns:
-            df["startTimeUtc"] = parse_timestamps_series(df["startTime"])
-            df = df.sort_values("startTimeUtc", ascending=False, na_position="last").reset_index(drop=True)
+        if "startTime" in df.columns and df["startTimeUtc"].isna().any():
+            missing = df["startTimeUtc"].isna() & df["startTime"].notna()
+            if missing.any():
+                df["startTimeUtc"] = parse_timestamps_series(df["startTime"])
+                df = df.sort_values("startTimeUtc", ascending=False, na_position="last").reset_index(drop=True)
         return df
 
     def get_feed(self, athlete_id: str, *, limit: int = 0) -> List[FastActivityItem]:
