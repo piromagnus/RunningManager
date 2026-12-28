@@ -93,8 +93,9 @@ def _build_strava_api_error(status_code: int, body_text: str) -> StravaApiError:
     if status_code == 403 and resource.lower() == "application" and code.lower() == "inactive":
         user_msg = (
             "L'application API Strava est désactivée (« Application Status: Inactive », HTTP 403). "
-            "Réactivez ou vérifiez votre application sur https://www.strava.com/settings/api, "
-            "ou utilisez l'import d'archive GDPR Strava / Garmin Connect en attendant."
+            "Depuis le 30 juin 2026, Strava exige un abonnement Strava actif sur le compte propriétaire "
+            "de l'application (Standard Tier). Réactivez-la sur https://www.strava.com/settings/api, "
+            "ou utilisez Garmin Connect / l'archive GDPR Strava (gratuits)."
         )
     elif status_code == 401:
         user_msg = (

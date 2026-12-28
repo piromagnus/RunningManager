@@ -23,12 +23,11 @@ import pandas as pd
 import pytest
 from cryptography.fernet import Fernet
 
-from core.ingestion.dedup import ActivityMatchIndex, find_duplicate_pairs
 from core.storage.duckdb_store import DuckDBStore
 from persistence.repositories import ActivitiesRepo
 from services.garmin_archive_service import GarminArchiveService
 from services.garmin_import_api import GarminImportService
-from services.strava_service import StravaApiError, StravaService
+from services.strava_service import StravaService
 from utils.config import Config
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -74,6 +73,8 @@ def _make_config(tmp_path: Path) -> Config:
 
 
 def test_strava_403_application_inactive_raises_actionable_error(tmp_path: Path) -> None:
+    from services.strava_service import StravaApiError
+
     cfg = _make_config(tmp_path)
     store = DuckDBStore(base_dir=tmp_path)
     try:
@@ -146,6 +147,8 @@ def test_integration_slots_guard_all_external_sync_calls_with_try_except() -> No
 def test_cross_provider_dedup_handles_strava_fake_z_and_garmin_utc_without_false_positives() -> None:
     """Match Strava fake-Z local timestamps against Garmin local & FIT UTC timestamps,
     while rejecting distinct workouts (e.g. warmup + race or morning + evening)."""
+    from core.ingestion.dedup import ActivityMatchIndex, find_duplicate_pairs
+
     existing = pd.DataFrame(
         [
             {
