@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import inspect
 import json
 import time
 from pathlib import Path
@@ -310,3 +311,99 @@ def test_garmin_sync_skips_redundant_get_activity_runs_concurrently_and_batches_
         assert store.data_version("activity_metadata_state") == v_before
     finally:
         store.close()
+
+
+def test_shift_left_echarts_call_signatures_valid_across_repo() -> None:
+    """Shift-left AST guard: validate every call to core.ui.echarts helpers across core/ & modules/.
+
+    Catches mismatched keyword or positional arguments (e.g. `bar_chart_option(x=..., series=...)`)
+    before deployment without needing a browser.
+    """
+    from core.ui import echarts
+
+    checked_fns = {
+        "base_option": inspect.signature(echarts.base_option),
+        "line_chart_option": inspect.signature(echarts.line_chart_option),
+        "bar_chart_option": inspect.signature(echarts.bar_chart_option),
+        "scatter_chart_option": inspect.signature(echarts.scatter_chart_option),
+        "render_echarts": inspect.signature(echarts.render_echarts),
+    }
+
+    repo_root = Path(__file__).resolve().parents[1]
+    calls_checked = 0
+    for folder in (repo_root / "core", repo_root / "modules"):
+        for py_file in sorted(folder.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                fn_name = None
+                if isinstance(node.func, ast.Name):
+                    fn_name = node.func.id
+                elif isinstance(node.func, ast.Attribute):
+                    fn_name = node.func.attr
+                if fn_name not in checked_fns:
+                    continue
+                if any(isinstance(a, ast.Starred) for a in node.args) or any(
+                    kw.arg is None for kw in node.keywords
+                ):
+                    continue
+                pos_placeholders = [object() for _ in node.args]
+                kw_placeholders = {kw.arg: object() for kw in node.keywords if kw.arg is not None}
+                try:
+                    checked_fns[fn_name].bind(*pos_placeholders, **kw_placeholders)
+                except TypeError as exc:
+                    rel = py_file.relative_to(repo_root)
+                    pytest.fail(f"Invalid call to {fn_name}() at {rel}:{node.lineno}: {exc}")
+                calls_checked += 1
+
+    assert calls_checked >= 15
+
+
+def test_telemetry_view_renders_end_to_end_with_real_events(tmp_path: Path) -> None:
+    """End-to-end execution of render_telemetry_tab() via Streamlit AppTest catches UI runtime errors."""
+    from streamlit.testing.v1 import AppTest
+
+    cfg = _make_config(tmp_path)
+    api = create_core_api(cfg, auto_migrate=False, manifests=all_module_manifests())
+    try:
+        api.telemetry.track("page.activities", "view", category="page_view", module_id="activities")
+        api.telemetry.track("activities.open_detail", "click", module_id="activities", duration_ms=14.2)
+        api.telemetry.track(
+            "garmin.sync", "sync", category="error", module_id="integrations_garmin", status="error"
+        )
+    finally:
+        api.close()
+
+    script = f"""
+from pathlib import Path
+from core.api import create_core_api
+from core.config import Config
+from core.pages.telemetry_view import render_telemetry_tab
+from modules import all_module_manifests
+
+tmp = Path({str(tmp_path)!r})
+cfg = Config(
+    strava_client_id=None,
+    strava_client_secret=None,
+    strava_redirect_uri=None,
+    data_dir=tmp,
+    encryption_key=None,
+    timeseries_dir=tmp / "timeseries",
+    raw_strava_dir=tmp / "raw" / "strava",
+    laps_dir=tmp / "laps",
+    mapbox_token=None,
+    metrics_ts_dir=tmp / "metrics_ts",
+    speed_profile_dir=tmp / "speed_profil",
+    n_cluster=5,
+)
+api = create_core_api(cfg, auto_migrate=False, manifests=all_module_manifests())
+try:
+    render_telemetry_tab(api)
+finally:
+    api.close()
+"""
+    at = AppTest.from_string(script, default_timeout=15)
+    at.run()
+    assert not at.exception, f"render_telemetry_tab raised: {at.exception}"
+

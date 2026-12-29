@@ -8,13 +8,44 @@ filterable recent action logs, JSONL export, and purge controls.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Dict
 
 import pandas as pd
 import streamlit as st
 
 from core.ui.components import render_kpi_row
 from core.ui.echarts import PALETTE, bar_chart_option, line_chart_option, render_echarts
+
+
+def build_module_activity_chart(modules_df: pd.DataFrame) -> Dict[str, Any]:
+    """Build stacked ECharts bar option for per-module page views, actions, and errors."""
+    return bar_chart_option(
+        modules_df,
+        x_col="module_id",
+        y_cols=[
+            ("page_views", "Pages vues"),
+            ("actions", "Actions"),
+            ("errors", "Erreurs"),
+        ],
+        title="Activité par module",
+        stacked=True,
+        colors=[PALETTE[1], PALETTE[2], "#EF4444"],
+    )
+
+
+def build_daily_activity_chart(daily_df: pd.DataFrame) -> Dict[str, Any]:
+    """Build ECharts line option for daily total events and actions."""
+    return line_chart_option(
+        daily_df,
+        x_col="day",
+        y_cols=[
+            ("events", "Événements"),
+            ("actions", "Actions"),
+        ],
+        title="Événements par jour",
+        colors=[PALETTE[1], PALETTE[2]],
+        zoom=False,
+    )
 
 
 def render_telemetry_tab(api: Any) -> None:
@@ -59,29 +90,11 @@ def render_telemetry_tab(api: Any) -> None:
 
     if not modules_df.empty and modules_df["events"].sum() > 0:
         st.markdown("#### Utilisation par module")
-        mod_chart = bar_chart_option(
-            x=modules_df["module_id"].tolist(),
-            series=[
-                ("Pages vues", modules_df["page_views"].tolist(), PALETTE[1]),
-                ("Actions", modules_df["actions"].tolist(), PALETTE[2]),
-                ("Erreurs", modules_df["errors"].tolist(), "#EF4444"),
-            ],
-            title="Activité par module",
-            stacked=True,
-        )
-        render_echarts(mod_chart, height=260, key="tel_mod_bar")
+        render_echarts(build_module_activity_chart(modules_df), height=260, key="tel_mod_bar")
 
     if not daily_df.empty:
         st.markdown("#### Activité quotidienne")
-        day_chart = line_chart_option(
-            x=daily_df["day"].tolist(),
-            series=[
-                ("Événements", daily_df["events"].tolist(), PALETTE[1]),
-                ("Actions", daily_df["actions"].tolist(), PALETTE[2]),
-            ],
-            title="Événements par jour",
-        )
-        render_echarts(day_chart, height=240, key="tel_daily_line")
+        render_echarts(build_daily_activity_chart(daily_df), height=240, key="tel_daily_line")
 
     with st.expander("Détail par module (couverture & temps moyen)", expanded=True):
         st.dataframe(modules_df, use_container_width=True, hide_index=True)
