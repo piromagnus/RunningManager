@@ -121,6 +121,6 @@ def render_comparison_table(
 
     st.dataframe(
         comparison_display_df.drop(columns=["_time_delta_color"]),
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
     )

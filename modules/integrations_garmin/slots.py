@@ -38,9 +38,9 @@ def _render_garmin_login_ui(api: Any, api_svc: GarminImportService) -> None:
             )
             c_ok, c_cancel = st.columns(2)
             submitted = c_ok.form_submit_button(
-                "Valider le code", type="primary", use_container_width=True
+                "Valider le code", type="primary", width="stretch"
             )
-            cancelled = c_cancel.form_submit_button("Annuler", use_container_width=True)
+            cancelled = c_cancel.form_submit_button("Annuler", width="stretch")
         if cancelled:
             api.telemetry.track("garmin.mfa_cancel", "cancel", module_id="integrations_garmin")
             st.session_state.pop(_MFA_STATE_KEY, None)
@@ -77,7 +77,7 @@ def _render_garmin_login_ui(api: Any, api_svc: GarminImportService) -> None:
         )
         domain = c_dom.selectbox("Domaine Garmin", ["garmin.com", "garmin.cn"], index=0)
         submitted = st.form_submit_button(
-            "Se connecter à Garmin Connect", type="primary", use_container_width=True
+            "Se connecter à Garmin Connect", type="primary", width="stretch"
         )
 
     if submitted:
@@ -138,7 +138,7 @@ def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
                 f"Synchroniser {int(days)} jours Garmin",
                 type="primary",
                 key="mod_garmin_sync",
-                use_container_width=True,
+                width="stretch",
             ):
                 try:
                     with api.telemetry.measure(
@@ -216,7 +216,7 @@ def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
                         st.info("Aucune nouvelle activité Garmin.")
                 except Exception as exc:
                     st.error(f"La synchronisation Garmin a échoué : {exc}")
-            if c_disc.button("Déconnecter", key="mod_garmin_disconnect", use_container_width=True):
+            if c_disc.button("Déconnecter", key="mod_garmin_disconnect", width="stretch"):
                 api_svc.disconnect()
                 api.telemetry.track(
                     "garmin.disconnect", "disconnect", module_id="integrations_garmin", athlete_id=athlete_id
@@ -246,7 +246,7 @@ def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
                             "✅ Appliquer",
                             key=f"garmin_prop_ok_{prop.activity_id}",
                             type="primary",
-                            use_container_width=True,
+                            width="stretch",
                         ):
                             meta_svc.accept_proposal(prop.activity_id)
                             api.telemetry.track(
@@ -260,7 +260,7 @@ def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
                         if b_no.button(
                             "❌ Garder ma version",
                             key=f"garmin_prop_no_{prop.activity_id}",
-                            use_container_width=True,
+                            width="stretch",
                         ):
                             meta_svc.dismiss_proposal(prop.activity_id)
                             api.telemetry.track(

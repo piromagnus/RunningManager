@@ -26,7 +26,7 @@ def render_unlinked_sessions_slot(api: Any, ctx: Dict[str, Any]) -> None:
     unlinked = link_svc.available_planned_sessions(athlete_id)
     if unlinked is None or unlinked.empty:
         return
-    st.dataframe(unlinked.head(20), use_container_width=True, hide_index=True)
+    st.dataframe(unlinked.head(20), width="stretch", hide_index=True)
 
 
 def render_activity_link_action_slot(api: Any, ctx: Dict[str, Any]) -> None:
@@ -39,7 +39,7 @@ def render_activity_link_action_slot(api: Any, ctx: Dict[str, Any]) -> None:
         st.caption(f"Séance liée : `{detail.planned_session_id[:8]}`")
         return
 
-    with st.popover("Associer une séance", use_container_width=True):
+    with st.popover("Associer une séance", width="stretch"):
         link_svc = LinkingService(api.store)
         planned = PlannedSessionsRepo(api.store).list(athleteId=detail.athlete_id)
         if planned.empty:
@@ -82,6 +82,6 @@ def render_activity_intervals_tab_slot(api: Any, ctx: Dict[str, Any]) -> None:
             st.info("Aucune comparaison d'intervalles disponible.")
             return
         rows = [asdict(m) for m in comp]
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
     except Exception as exc:
         st.caption(f"Comparaison intervalles indisponible : {exc}")

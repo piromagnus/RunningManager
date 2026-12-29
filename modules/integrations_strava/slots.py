@@ -79,7 +79,7 @@ def render_strava_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
                 f"Synchroniser les {days} derniers jours",
                 type="primary",
                 key="mod_strava_sync",
-                use_container_width=True,
+                width="stretch",
             ):
                 try:
                     with api.telemetry.measure(
@@ -117,7 +117,7 @@ def render_strava_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
             if c2.button(
                 "Reconstruire depuis le cache Strava",
                 key="mod_strava_rebuild",
-                use_container_width=True,
+                width="stretch",
             ):
                 try:
                     with api.telemetry.measure(
@@ -133,7 +133,7 @@ def render_strava_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
                     st.cache_data.clear()
                 except Exception as exc:
                     st.error(f"Reconstruction cache Strava impossible : {exc}")
-            if c3.button("Déconnecter", key="mod_strava_disconnect", use_container_width=True):
+            if c3.button("Déconnecter", key="mod_strava_disconnect", width="stretch"):
                 strava_svc.disconnect(athlete_id)
                 api.telemetry.track(
                     "strava.disconnect", "disconnect", module_id="integrations_strava", athlete_id=athlete_id

@@ -341,3 +341,17 @@ def test_w8_shift_left_ast_guards_for_interval_editor_and_fragment_rerun() -> No
                                 f"Avoid st.rerun(scope='fragment') at "
                                 f"{py_file.relative_to(repo_root)}:{node.lineno} (use st.rerun())"
                             )
+                # 3. Ban deprecated Streamlit `use_container_width` (use width='stretch'/'content')
+                for k in node.keywords:
+                    if k.arg == "use_container_width":
+                        pytest.fail(
+                            f"Deprecated use_container_width at "
+                            f"{py_file.relative_to(repo_root)}:{node.lineno} (use width='stretch')"
+                        )
+
+    # 4. Ban deprecated pandas fillna(method=...) and datetime.utcnow() across app/services
+    for folder in (repo_root / "core", repo_root / "modules", repo_root / "services", repo_root / "widgets"):
+        for py_file in sorted(folder.rglob("*.py")):
+            src = py_file.read_text(encoding="utf-8")
+            assert "fillna(method=" not in src, f"Deprecated fillna(method=...) in {py_file.relative_to(repo_root)}"
+            assert "datetime.utcnow(" not in src, f"Deprecated datetime.utcnow() in {py_file.relative_to(repo_root)}"

@@ -32,7 +32,7 @@ def render_replan_action_slot(api: Any, ctx: Dict[str, Any]) -> None:
         "Replanifier l'activité",
         disabled=not can_replan,
         key=f"rp_replan_{activity_id}",
-        use_container_width=True,
+        width="stretch",
         help="Charge la trace GPS, l'altitude et les allures réelles dans Race Pacing.",
     ):
         api.telemetry.track(
@@ -96,7 +96,7 @@ def render_pacing_comparison_tab_slot(api: Any, ctx: Dict[str, Any]) -> None:
         comp = pacer_svc.compare_race_segments_with_activity(linked_race_id, activity_id, ts_df)
         if isinstance(comp, pd.DataFrame) and not comp.empty:
             render_echarts(build_pacer_deltas_option(comp), height=280, key=f"rp_del_{activity_id}")
-            st.dataframe(comp, use_container_width=True, hide_index=True)
+            st.dataframe(comp, width="stretch", hide_index=True)
         else:
             st.info("Aucune comparaison disponible pour ce lien.")
     except Exception as exc:

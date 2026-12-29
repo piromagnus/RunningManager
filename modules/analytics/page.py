@@ -202,7 +202,7 @@ def render_analytics_page(api: Any) -> None:
                     filtered_out[["label", "count", "hours", "trimp"]].rename(
                         columns={"label": "Sport", "count": "Séances", "hours": "Heures", "trimp": "TRIMP"}
                     ),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 

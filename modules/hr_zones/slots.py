@@ -44,7 +44,7 @@ def render_activity_hr_zones_tab(api: Any, ctx: Dict[str, Any]) -> None:
         st.info("Zones HR (GMM) non disponibles pour cette activité.")
         return
     render_echarts(build_activity_zones_option(zones_df), height=300, key=f"hrz_act_{activity_id}")
-    st.dataframe(zones_df, use_container_width=True, hide_index=True)
+    st.dataframe(zones_df, width="stretch", hide_index=True)
 
 
 def filter_dashboard_hr_zones_df(

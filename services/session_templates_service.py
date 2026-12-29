@@ -165,7 +165,7 @@ class SessionTemplatesService:
         self.repo.update(
             template_id,
             {
-                "lastUsedAt": dt.datetime.utcnow().date().isoformat(),
+                "lastUsedAt": dt.datetime.now(dt.timezone.utc).date().isoformat(),
             },
         )
         return planned_session_id

@@ -47,7 +47,7 @@ def _render_gps_map(ts_df: pd.DataFrame) -> None:
         longitude=float(coords["lon"].mean()),
         zoom=12,
     )
-    st.pydeck_chart(pdk.Deck(layers=[layer], initial_view_state=view), use_container_width=True)
+    st.pydeck_chart(pdk.Deck(layers=[layer], initial_view_state=view), width="stretch")
 
 
 def render_activity_detail_page(api: Any) -> None:
@@ -111,7 +111,7 @@ def render_activity_detail_page(api: Any) -> None:
                 "✅ Appliquer la modif distante",
                 key=f"prop_acc_{activity_id}",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
             ):
                 metadata_svc.accept_proposal(activity_id)
                 api.telemetry.track(
@@ -126,7 +126,7 @@ def render_activity_detail_page(api: Any) -> None:
             if p_keep.button(
                 "❌ Garder ma version",
                 key=f"prop_keep_{activity_id}",
-                use_container_width=True,
+                width="stretch",
             ):
                 metadata_svc.dismiss_proposal(activity_id)
                 api.telemetry.track(
@@ -143,7 +143,7 @@ def render_activity_detail_page(api: Any) -> None:
         with st.form(f"edit_meta_form_{activity_id}"):
             new_title = st.text_input("Titre", value=detail.title or "")
             new_desc = st.text_area("Description", value=detail.description or "", height=100)
-            if st.form_submit_button("Enregistrer", type="primary", use_container_width=True):
+            if st.form_submit_button("Enregistrer", type="primary", width="stretch"):
                 try:
                     metadata_svc.save_local_edit(
                         activity_id,
@@ -187,7 +187,7 @@ def render_activity_detail_page(api: Any) -> None:
     action_contribs = api.registry.slots_for("activity.detail.actions")
     with st.expander("Actions & Export (GPX, Recalcul, Lien, Replan)", expanded=False):
         cols = st.columns(2 + len(action_contribs))
-        if cols[0].button("Recalculer métriques", key=f"det_rec_{activity_id}", use_container_width=True):
+        if cols[0].button("Recalculer métriques", key=f"det_rec_{activity_id}", width="stretch"):
             with api.telemetry.measure(
                 "activity.recompute_metrics",
                 "recompute",
@@ -208,7 +208,7 @@ def render_activity_detail_page(api: Any) -> None:
                 data=gpx_bytes,
                 file_name=f"activity-{activity_id}.gpx",
                 mime="application/gpx+xml",
-                use_container_width=True,
+                width="stretch",
             ):
                 api.telemetry.track(
                     "activity.export_gpx",
@@ -218,7 +218,7 @@ def render_activity_detail_page(api: Any) -> None:
                     metadata={"activity_id": activity_id, "bytes": len(gpx_bytes)},
                 )
         else:
-            cols[1].button("Exporter GPX", disabled=True, use_container_width=True)
+            cols[1].button("Exporter GPX", disabled=True, width="stretch")
 
         for col, contrib in zip(cols[2:], action_contribs):
             with col:

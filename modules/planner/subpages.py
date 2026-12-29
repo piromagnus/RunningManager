@@ -106,4 +106,4 @@ def render_session_creator_page(api: Any) -> None:
         st.info("Aucun modèle de séance pour cet athlète.")
     else:
         st.subheader("Modèles existants")
-        st.dataframe(existing, use_container_width=True, hide_index=True)
+        st.dataframe(existing, width="stretch", hide_index=True)

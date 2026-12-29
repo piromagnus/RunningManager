@@ -986,9 +986,12 @@ class MetricsComputationService:
         if planned_agg.empty and actual_agg.empty:
             return pd.DataFrame(columns=self.weekly_repo.headers)
 
-        weeks = pd.concat(
-            [planned_agg[["isoYear", "isoWeek"]], actual_agg[["isoYear", "isoWeek"]]]
-        ).drop_duplicates()
+        week_frames = [
+            frame[["isoYear", "isoWeek"]]
+            for frame in (planned_agg, actual_agg)
+            if not frame.empty
+        ]
+        weeks = pd.concat(week_frames, ignore_index=True).drop_duplicates()
         records: List[Dict[str, object]] = []
 
         for _, wk in weeks.iterrows():

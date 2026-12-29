@@ -109,7 +109,7 @@ def render_athlete_page(api: Any) -> None:
             return
         th_df = thresholds_repo.list(athleteId=athlete_id)
         if not th_df.empty:
-            edited = st.data_editor(th_df, use_container_width=True, num_rows="dynamic", key="th_editor")
+            edited = st.data_editor(th_df, width="stretch", num_rows="dynamic", key="th_editor")
             if st.button("Sauvegarder les seuils", type="primary"):
                 all_th = thresholds_repo.list()
                 other = (

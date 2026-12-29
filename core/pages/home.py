@@ -51,7 +51,7 @@ def render_home_page(api: Any) -> None:
             chunk = available[row_start : row_start + 3]
             cols = st.columns(len(chunk))
             for col, (pid, lbl) in zip(cols, chunk):
-                if col.button(lbl, key=f"home_go_{pid}", use_container_width=True):
+                if col.button(lbl, key=f"home_go_{pid}", width="stretch"):
                     api.telemetry.track(
                         "home.quick_nav",
                         "click",

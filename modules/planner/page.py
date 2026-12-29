@@ -51,7 +51,7 @@ def render_planner_page(api: Any) -> None:
 
     week_anchor = st.session_state.get("planner_week_start") or iso_week_start(dt.date.today())
     nav1, nav2, nav3, nav4 = st.columns([1, 2, 1, 1.4])
-    if nav1.button("← Semaine préc.", use_container_width=True):
+    if nav1.button("← Semaine préc.", width="stretch"):
         api.telemetry.track("planner.week_nav", "prev", module_id="planner", athlete_id=athlete_id)
         st.session_state["planner_week_start"] = week_anchor - dt.timedelta(days=7)
         st.rerun()
@@ -61,11 +61,11 @@ def render_planner_page(api: Any) -> None:
         f"Semaine du {week_anchor.strftime('%d/%m/%Y')} au {week_end.strftime('%d/%m/%Y')}</div>",
         unsafe_allow_html=True,
     )
-    if nav3.button("Semaine suiv. →", use_container_width=True):
+    if nav3.button("Semaine suiv. →", width="stretch"):
         api.telemetry.track("planner.week_nav", "next", module_id="planner", athlete_id=athlete_id)
         st.session_state["planner_week_start"] = week_anchor + dt.timedelta(days=7)
         st.rerun()
-    if nav4.button("Créer un modèle", use_container_width=True):
+    if nav4.button("Créer un modèle", width="stretch"):
         api.telemetry.track("planner.week_nav", "open_creator", category="navigation", module_id="planner")
         st.switch_page(st.session_state["_page_map"]["session_creator"])
 
@@ -156,7 +156,7 @@ def render_planner_page(api: Any) -> None:
             steps_json = json.dumps(edited_steps, ensure_ascii=False)
 
         b_save, b_del, b_cancel = st.columns(3)
-        if b_save.button("💾 Enregistrer la séance", type="primary", use_container_width=True):
+        if b_save.button("💾 Enregistrer la séance", type="primary", width="stretch"):
             payload = {
                 "athleteId": athlete_id,
                 "date": s_date.isoformat(),
@@ -184,7 +184,7 @@ def render_planner_page(api: Any) -> None:
             st.session_state.pop("planner_edit", None)
             st.success("Séance enregistrée.")
             st.rerun()
-        if existing and b_del.button("🗑️ Supprimer", use_container_width=True):
+        if existing and b_del.button("🗑️ Supprimer", width="stretch"):
             sessions_repo.delete(str(edit_sid))
             metrics_svc.recompute_planned_incremental(athlete_id, s_date)
             api.telemetry.track("planner.delete_session", "delete", module_id="planner", athlete_id=athlete_id)
@@ -192,7 +192,7 @@ def render_planner_page(api: Any) -> None:
             st.session_state.pop("planner_edit", None)
             st.success("Séance supprimée.")
             st.rerun()
-        if existing and b_cancel.button("Annuler l'édition", use_container_width=True):
+        if existing and b_cancel.button("Annuler l'édition", width="stretch"):
             api.telemetry.track("planner.cancel_edit", "click", module_id="planner", athlete_id=athlete_id)
             st.session_state.pop("planner_edit_sid", None)
             st.session_state.pop("planner_edit", None)
@@ -216,7 +216,7 @@ def render_planner_page(api: Any) -> None:
     with tab_templates:
         t1, t2 = st.columns(2)
         tpl_name = t1.text_input("Nom du modèle de semaine", key="wk_tpl_name")
-        if t2.button("Sauvegarder cette semaine", use_container_width=True):
+        if t2.button("Sauvegarder cette semaine", width="stretch"):
             if tpl_name.strip():
                 week_templates.save_week_template(athlete_id, week_records, week_anchor, tpl_name.strip())
                 api.telemetry.track(

@@ -43,10 +43,10 @@ def _render_modules_tab(api: Any) -> None:
     all_ids = [m.id for m in manifests]
 
     p1, p2, _ = st.columns([1, 1, 3])
-    if p1.button("Tout activer", use_container_width=True):
+    if p1.button("Tout activer", width="stretch"):
         api.registry.set_preset(all_ids, preset_name="all")
         st.rerun()
-    if p2.button("Mode essentiel", use_container_width=True):
+    if p2.button("Mode essentiel", width="stretch"):
         api.registry.set_preset(
             ["activities", "dashboard", "integrations_strava", "integrations_garmin"],
             preset_name="essential",
@@ -177,7 +177,7 @@ def _render_coach_and_data_tab(api: Any, athlete_id: str | None) -> None:
     )
     b1, b2, b3, b4 = st.columns(4)
     engine = MetricsEngine(api)
-    if b1.button("Recalculer métriques manquantes", disabled=not athlete_id, use_container_width=True):
+    if b1.button("Recalculer métriques manquantes", disabled=not athlete_id, width="stretch"):
         assert athlete_id is not None
         with api.telemetry.measure(
             "settings.recompute_missing", "recompute", module_id="core", athlete_id=athlete_id
@@ -185,19 +185,19 @@ def _render_coach_and_data_tab(api: Any, athlete_id: str | None) -> None:
             ids = engine.recompute_missing(athlete_id)
             meta["recomputed"] = len(ids)
         st.success(f"{len(ids)} activité(s) recalculée(s).")
-    if b2.button("Tout recalculer", use_container_width=True):
+    if b2.button("Tout recalculer", width="stretch"):
         with api.telemetry.measure(
             "settings.recompute_all", "recompute", module_id="core", athlete_id=athlete_id or ""
         ):
             with st.spinner("Recalcul global en cours..."):
                 engine.recompute_all(athlete_id=athlete_id)
         st.success("Toutes les métriques ont été recalculées.")
-    if b3.button("Compacter Parquet ZSTD", use_container_width=True):
+    if b3.button("Compacter Parquet ZSTD", width="stretch"):
         with api.telemetry.measure("settings.compact_parquet", "compact", module_id="core"):
             for ds in ("timeseries", "metrics_ts", "laps", "hr_zones", "speed_profil"):
                 api.store.compact_dataset_to_parquet(ds)
         st.success("Datasets Parquet compactés.")
-    if b4.button("Exporter CSV portable", use_container_width=True):
+    if b4.button("Exporter CSV portable", width="stretch"):
         export_dir = Path(api.config.data_dir) / "portable_export_csv"
         with api.telemetry.measure("settings.export_csv", "export", module_id="core") as meta:
             res = api.store.export_to_csv(export_dir, include_timeseries=False)

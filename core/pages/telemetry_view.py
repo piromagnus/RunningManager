@@ -97,7 +97,7 @@ def render_telemetry_tab(api: Any) -> None:
         render_echarts(build_daily_activity_chart(daily_df), height=240, key="tel_daily_line")
 
     with st.expander("Détail par module (couverture & temps moyen)", expanded=True):
-        st.dataframe(modules_df, use_container_width=True, hide_index=True)
+        st.dataframe(modules_df, width="stretch", hide_index=True)
 
     col_used, col_unused = st.columns(2)
     with col_used:
@@ -107,7 +107,7 @@ def render_telemetry_tab(api: Any) -> None:
         else:
             st.dataframe(
                 used_df[["module_id", "label", "kind", "count", "last_used"]],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
     with col_unused:
@@ -119,7 +119,7 @@ def render_telemetry_tab(api: Any) -> None:
         else:
             st.dataframe(
                 view_unused[["module_id", "label", "kind", "feature"]],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
 
@@ -146,7 +146,7 @@ def render_telemetry_tab(api: Any) -> None:
     else:
         st.dataframe(
             logs_df[["ts_utc", "category", "module_id", "feature", "action", "status", "duration_ms", "metadata_json"]],
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -158,15 +158,15 @@ def render_telemetry_tab(api: Any) -> None:
         file_name="running_manager_actions.jsonl",
         mime="application/x-ndjson",
         disabled=not jsonl_bytes,
-        use_container_width=True,
+        width="stretch",
     ):
         api.telemetry.track("settings.telemetry_export", "export", module_id="core")
-    if e2.button("Purger > 90 jours", use_container_width=True):
+    if e2.button("Purger > 90 jours", width="stretch"):
         removed = api.telemetry.purge(older_than_days=90)
         api.telemetry.track("settings.telemetry_purge", "purge_90d", module_id="core", metadata={"removed": removed})
         st.success(f"{removed} événement(s) ancien(s) supprimé(s).")
         st.rerun()
-    if e3.button("Vider tout l'historique", use_container_width=True):
+    if e3.button("Vider tout l'historique", width="stretch"):
         removed = api.telemetry.purge()
         api.telemetry.track(
             "settings.telemetry_purge", "purge_all", module_id="core", metadata={"removed": removed}

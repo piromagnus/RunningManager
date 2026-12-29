@@ -140,7 +140,7 @@ def render_race_pacing_page(api: Any) -> None:
             )
             st.rerun()
 
-    edited_segs = st.data_editor(segments_df, use_container_width=True, key="rp_seg_editor")
+    edited_segs = st.data_editor(segments_df, width="stretch", key="rp_seg_editor")
     total_km = float(pd.to_numeric(edited_segs.get("distanceKm", 0), errors="coerce").fillna(0).sum())
     total_asc = float(
         pd.to_numeric(edited_segs.get("ascentM", edited_segs.get("elevGainM", 0)), errors="coerce").fillna(0).sum()

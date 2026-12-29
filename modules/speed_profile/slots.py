@@ -123,7 +123,7 @@ def render_dashboard_speed_profile_tab(api: Any, ctx: Dict[str, Any]) -> None:
         env = estimate_hrr_duration_envelope(acts, hr_rest=hr_rest, hr_max=hr_max, categories=None)
         if not env.empty:
             with st.expander("Enveloppe observée HRR vs Durée", expanded=False):
-                st.dataframe(env, use_container_width=True, hide_index=True)
+                st.dataframe(env, width="stretch", hide_index=True)
 
 
 def on_metrics_recomputed(api: Any, event: DomainEvent) -> None:
