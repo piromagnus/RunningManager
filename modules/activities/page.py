@@ -76,7 +76,7 @@ def render_activities_page(api: Any) -> None:
             if f2.button("Réinitialiser", key=f"act_reset_{v}", use_container_width=True):
                 api.telemetry.track("activities.filter_reset", "click", module_id="activities", athlete_id=athlete_id)
                 st.session_state["act_filter_v"] = v + 1
-                st.rerun(scope="fragment")
+                st.rerun()
 
             c1, c2, c3 = st.columns(3)
             dist_r = _metric_slider(c1, "Distance (km)", full_df["distanceKm"], step=0.5, key=f"f_d_{v}")
@@ -165,7 +165,7 @@ def render_activities_page(api: Any) -> None:
                     metadata={"new_limit": page_size + 24},
                 )
                 st.session_state["act_limit"] = page_size + 24
-                st.rerun(scope="fragment")
+                st.rerun()
 
     _feed_fragment()
 

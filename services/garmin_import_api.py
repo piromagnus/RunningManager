@@ -88,9 +88,15 @@ class GarminImportService:
     def __post_init__(self) -> None:
         self.activities = ActivitiesRepo(self.storage)
 
+    def _try_fernet(self) -> Any:
+        try:
+            return get_fernet(self.config.encryption_key)
+        except Exception:
+            return None
+
     @property
     def has_encryption_key(self) -> bool:
-        return get_fernet(self.config.encryption_key) is not None
+        return self._try_fernet() is not None
 
     @property
     def is_connected(self) -> bool:
@@ -102,7 +108,7 @@ class GarminImportService:
 
     def connection_info(self) -> GarminConnectionInfo:
         """Return status and non-secret metadata for the stored encrypted Garmin session."""
-        fernet = get_fernet(self.config.encryption_key)
+        fernet = self._try_fernet()
         if fernet is None:
             return GarminConnectionInfo(connected=False, domain=self.config.garmin_domain)
         session = self._load_stored_session(fernet)
@@ -652,7 +658,7 @@ class GarminImportService:
         return imported_ids
 
     def _require_fernet(self) -> Any:
-        fernet = get_fernet(self.config.encryption_key)
+        fernet = self._try_fernet()
         if fernet is None:
             raise RuntimeError(
                 "Set ENCRYPTION_KEY in the RunningManager .env file to encrypt Garmin tokens."

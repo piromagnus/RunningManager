@@ -163,7 +163,8 @@ def render_week_view(
                                                 session_for_template,
                                                 title=title_hint,
                                             )
-                                            get_session_templates_cached.clear()
+                                            if hasattr(get_session_templates_cached, "clear"):
+                                                get_session_templates_cached.clear()
                                             st.session_state["planner_flash"] = (
                                                 "success",
                                                 f"Modèle enregistré ({title_hint}) – id {template_id}",
@@ -176,7 +177,8 @@ def render_week_view(
                                         st.rerun()
                                     elif action.action == "delete":
                                         sessions_repo.delete(str(sid))
-                                        get_sessions_df_cached.clear()
+                                        if hasattr(get_sessions_df_cached, "clear"):
+                                            get_sessions_df_cached.clear()
                                         st.rerun()
                                     elif action.action == "view":
                                         st.session_state["session_view_sid"] = str(sid)

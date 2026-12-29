@@ -11,6 +11,7 @@ import datetime as dt
 import json
 from typing import Any
 
+import pandas as pd
 import streamlit as st
 
 from core.events import PlannedSessionChanged
@@ -22,8 +23,16 @@ from services.planner_service import PlannerService
 from services.session_templates_service import SessionTemplatesService
 from services.templates_service import TemplatesService
 from ui.interval_editor import render_interval_editor
+from utils.coercion import coerce_float, coerce_int
 from utils.formatting import fmt_decimal, fmt_m
 from widgets.week_view import render_week_view
+
+
+def _clean_text(val: Any) -> str:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    s = str(val)
+    return "" if s.strip().lower() in {"nan", "none"} else s
 
 
 def render_planner_page(api: Any) -> None:
@@ -76,8 +85,19 @@ def render_planner_page(api: Any) -> None:
     tab_editor, tab_templates = st.tabs(["📝 Éditeur de séance", "📋 Modèles de semaine"])
 
     with tab_editor:
-        edit_sid = st.session_state.get("planner_edit_sid")
+        edit_payload = st.session_state.get("planner_edit")
+        if isinstance(edit_payload, dict) and edit_payload.get("mode") == "edit":
+            edit_sid = edit_payload.get("plannedSessionId")
+        else:
+            edit_sid = st.session_state.get("planner_edit_sid")
         existing = sessions_repo.get(str(edit_sid)) if edit_sid else None
+        create_date = (
+            dt.date.fromisoformat(str(edit_payload["date"])[:10])
+            if isinstance(edit_payload, dict)
+            and edit_payload.get("mode") == "create"
+            and edit_payload.get("date")
+            else week_anchor
+        )
         s_type = st.selectbox(
             "Type de séance",
             ["FUNDAMENTAL_ENDURANCE", "LONG_RUN", "INTERVAL_SIMPLE", "RACE"],
@@ -89,42 +109,50 @@ def render_planner_page(api: Any) -> None:
             key="pl_sess_type",
         )
         c1, c2, c3 = st.columns(3)
+        raw_date = _clean_text(existing.get("date")) if existing else ""
         s_date = c1.date_input(
             "Date",
-            value=(
-                dt.date.fromisoformat(str(existing["date"])[:10]) if existing and existing.get("date") else week_anchor
-            ),
+            value=(dt.date.fromisoformat(raw_date[:10]) if raw_date else create_date),
             key="pl_sess_date",
         )
         s_dur = c2.number_input(
             "Durée (min)",
             min_value=0,
             max_value=1440,
-            value=int((float(existing.get("plannedDurationSec") or 3600)) // 60) if existing else 60,
+            value=coerce_int(coerce_float(existing.get("plannedDurationSec"), 3600.0) // 60, 60) if existing else 60,
             key="pl_sess_dur",
         )
         s_asc = c3.number_input(
             "D+ (m)",
             min_value=0,
             max_value=10000,
-            value=int(float(existing.get("plannedAscentM") or 0)) if existing else 0,
+            value=coerce_int(existing.get("plannedAscentM"), 0) if existing else 0,
             key="pl_sess_asc",
         )
         s_dist = st.number_input(
             "Distance (km, 0 = auto)",
             min_value=0.0,
             max_value=300.0,
-            value=float(existing.get("plannedDistanceKm") or 0.0) if existing else 0.0,
+            value=max(0.0, coerce_float(existing.get("plannedDistanceKm"), 0.0)) if existing else 0.0,
             step=0.5,
             key="pl_sess_dist",
         )
-        notes = st.text_area("Notes", value=str(existing.get("notes") or "") if existing else "", key="pl_notes")
+        notes = st.text_area("Notes", value=_clean_text(existing.get("notes")) if existing else "", key="pl_notes")
 
-        steps_json = str(existing.get("stepsJson") or "") if existing else ""
+        steps_json = _clean_text(existing.get("stepsJson")) if existing else ""
         if s_type == "INTERVAL_SIMPLE":
             th_df = thresholds_repo.list(athleteId=athlete_id)
-            initial_steps = json.loads(steps_json) if steps_json else {}
-            edited_steps = render_interval_editor(initial_steps, th_df, key_prefix="pl_int")
+            th_names = (
+                th_df["name"].dropna().astype(str).tolist()
+                if not th_df.empty and "name" in th_df.columns
+                else []
+            )
+            try:
+                parsed_steps = json.loads(steps_json) if steps_json else {}
+                initial_steps = parsed_steps if isinstance(parsed_steps, dict) else {}
+            except Exception:
+                initial_steps = {}
+            edited_steps = render_interval_editor("pl_int", initial_steps, th_names)
             steps_json = json.dumps(edited_steps, ensure_ascii=False)
 
         b_save, b_del, b_cancel = st.columns(3)
@@ -153,6 +181,7 @@ def render_planner_page(api: Any) -> None:
                 metadata={"type": s_type, "date": s_date.isoformat()},
             )
             st.session_state.pop("planner_edit_sid", None)
+            st.session_state.pop("planner_edit", None)
             st.success("Séance enregistrée.")
             st.rerun()
         if existing and b_del.button("🗑️ Supprimer", use_container_width=True):
@@ -160,11 +189,13 @@ def render_planner_page(api: Any) -> None:
             metrics_svc.recompute_planned_incremental(athlete_id, s_date)
             api.telemetry.track("planner.delete_session", "delete", module_id="planner", athlete_id=athlete_id)
             st.session_state.pop("planner_edit_sid", None)
+            st.session_state.pop("planner_edit", None)
             st.success("Séance supprimée.")
             st.rerun()
         if existing and b_cancel.button("Annuler l'édition", use_container_width=True):
             api.telemetry.track("planner.cancel_edit", "click", module_id="planner", athlete_id=athlete_id)
             st.session_state.pop("planner_edit_sid", None)
+            st.session_state.pop("planner_edit", None)
             st.rerun()
 
         # Quick apply from saved session template

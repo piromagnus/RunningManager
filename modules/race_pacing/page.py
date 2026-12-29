@@ -116,16 +116,29 @@ def render_race_pacing_page(api: Any) -> None:
         value=", ".join(str(x) for x in st.session_state.get("rp_aid_km", [])),
     )
     if st.button("Appliquer les ravitaillements") and isinstance(metrics_df, pd.DataFrame):
-        aids = [float(x.strip()) for x in aid_raw.split(",") if x.strip()]
-        st.session_state["rp_aid_km"] = aids
-        st.session_state["rp_segments"] = pacer_svc.segment_course(metrics_df, aid_stations_km=aids)
-        api.telemetry.track(
-            "race_pacing.apply_aid_stations",
-            "apply",
-            module_id="race_pacing",
-            metadata={"aid_count": len(aids)},
-        )
-        st.rerun()
+        try:
+            sep = ";" if ";" in aid_raw else ","
+            aids = []
+            for raw_tok in aid_raw.split(sep):
+                tok = raw_tok.strip().replace(",", ".") if sep == ";" else raw_tok.strip()
+                if not tok:
+                    continue
+                val = float(tok)
+                if val < 0:
+                    raise ValueError(f"distance négative : {tok}")
+                aids.append(val)
+        except ValueError as exc:
+            st.error(f"Ravitaillements invalides ({exc}). Saisissez des km numériques séparés par des virgules.")
+        else:
+            st.session_state["rp_aid_km"] = aids
+            st.session_state["rp_segments"] = pacer_svc.segment_course(metrics_df, aid_stations_km=aids)
+            api.telemetry.track(
+                "race_pacing.apply_aid_stations",
+                "apply",
+                module_id="race_pacing",
+                metadata={"aid_count": len(aids)},
+            )
+            st.rerun()
 
     edited_segs = st.data_editor(segments_df, use_container_width=True, key="rp_seg_editor")
     total_km = float(pd.to_numeric(edited_segs.get("distanceKm", 0), errors="coerce").fillna(0).sum())
