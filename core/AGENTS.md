@@ -7,7 +7,8 @@ Indispensable foundation of RunningManager. **Invariant**: `core/` MUST NEVER im
 | Path | Purpose |
 |------|---------|
 | `core/api.py` | `CoreAPI` façade + process-wide singleton (`get_core_api`, `create_core_api`) |
-| `core/config.py` | `.env` configuration loader + `redact()` |
+| `core/config.py` | `.env` configuration loader (`DEFAULT_ANALYTICS_SPORTS`, data dirs) + `redact()` |
+| `core/sports.py` | Canonical sport normalization (merges case/spacing/provider aliases), default sports config, filtered-out sports summary, and sport-filtered daily load builder |
 | `core/security.py` | Fernet encryption/decryption (`get_fernet`, `encrypt_text`, `decrypt_text`) |
 | `core/time.py` | Vectorized UTC timestamp parser, `sort_by_timestamp`, ISO week helpers |
 | `core/events.py` | Typed `EventBus` (auto-skips handlers of disabled modules & emits telemetry) |

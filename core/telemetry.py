@@ -73,6 +73,7 @@ FEATURE_CATALOG: Tuple[FeatureSpec, ...] = (
     FeatureSpec("settings.module_toggle", "core", "Activer/désactiver un module", "action"),
     FeatureSpec("settings.module_preset", "core", "Preset de modules", "action"),
     FeatureSpec("settings.save_coach", "core", "Enregistrer réglages Coach", "action"),
+    FeatureSpec("sports.filter_change", "core", "Modifier filtre des sports", "action"),
     FeatureSpec("settings.recompute_missing", "core", "Recalculer métriques manquantes", "action"),
     FeatureSpec("settings.recompute_all", "core", "Tout recalculer", "action"),
     FeatureSpec("settings.compact_parquet", "core", "Compacter Parquet ZSTD", "action"),

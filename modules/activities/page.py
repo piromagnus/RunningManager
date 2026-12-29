@@ -13,19 +13,10 @@ from typing import Any, Optional, Tuple
 import pandas as pd
 import streamlit as st
 
+from core.sports import load_configured_default_sports, sort_sport_codes, sport_label
 from core.ui.components import render_kpi_row, render_slot_sections, select_athlete
 from modules.activities.service import FastActivityFeedService
 from utils.formatting import fmt_decimal, fmt_km, fmt_m, format_duration
-
-_DEFAULT_SPORTS = {
-    "RUN",
-    "TRAIL_RUN",
-    "TRAILRUN",
-    "HIKE",
-    "RIDE",
-    "BIKE",
-    "BACKCOUNTRY_SKI",
-}
 
 
 def _metric_slider(
@@ -62,10 +53,9 @@ def render_activities_page(api: Any) -> None:
     @st.fragment
     def _feed_fragment() -> None:
         v = st.session_state.get("act_filter_v", 0)
-        sports_all = sorted(full_df["sportType"].dropna().unique().tolist())
-        defaults = [
-            s for s in sports_all if s.replace("_", "") in {d.replace("_", "") for d in _DEFAULT_SPORTS}
-        ]
+        sports_all = sort_sport_codes(full_df["sportType"].dropna().unique().tolist())
+        configured = set(load_configured_default_sports(api))
+        defaults = [s for s in sports_all if s in configured]
 
         query = st.text_input(
             "Rechercher par nom",
@@ -80,6 +70,7 @@ def render_activities_page(api: Any) -> None:
                 "Types d'activités",
                 options=sports_all,
                 default=defaults or sports_all,
+                format_func=sport_label,
                 key=f"act_sports_{v}",
             )
             if f2.button("Réinitialiser", key=f"act_reset_{v}", use_container_width=True):
@@ -136,7 +127,7 @@ def render_activities_page(api: Any) -> None:
                                 row.startTimeUtc.strftime("%d/%m/%Y") if pd.notna(row.startTimeUtc) else "—"
                             )
                             st.markdown(f"**{row.name or 'Activité'}**")
-                            st.caption(f"{row.sportType} · {date_lbl}")
+                            st.caption(f"{sport_label(row.sportType)} · {date_lbl}")
                             dur = (
                                 row.movingSec
                                 if (pd.notna(row.movingSec) and row.movingSec > 0)

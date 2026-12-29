@@ -16,16 +16,17 @@ SMOOTHING_WINDOW_SECONDS = 10
 # ACTIVITY CATEGORIES
 # ==============================================================================
 
-CATEGORY_ORDER = ["RUN", "TRAIL_RUN", "HIKE", "RIDE", "BACKCOUNTRY_SKI"]
+CATEGORY_ORDER = ["RUN", "TRAIL_RUN", "RIDE", "BACKCOUNTRY_SKI", "SOCCER", "HIKE"]
 # Bottom-to-top stack order for analytics category breakdown charts.
 CATEGORY_BREAKDOWN_STACK_ORDER = [
     "RUN",
     "TRAIL_RUN",
     "RIDE",
     "BACKCOUNTRY_SKI",
+    "SOCCER",
     "HIKE",
 ]
-PRIMARY_CATEGORIES = {"RUN", "TRAIL_RUN", "HIKE", "RIDE", "BACKCOUNTRY_SKI"}
+PRIMARY_CATEGORIES = {"RUN", "TRAIL_RUN", "HIKE", "RIDE", "BACKCOUNTRY_SKI", "SOCCER"}
 TRAINING_LOAD_CATEGORIES = {"RUN", "TRAIL_RUN", "HIKE", "BACKCOUNTRY_SKI"}
 
 CATEGORY_LABELS_FR = {
@@ -34,6 +35,7 @@ CATEGORY_LABELS_FR = {
     "HIKE": "Randonnée",
     "RIDE": "Cyclisme",
     "BACKCOUNTRY_SKI": "Ski de rando",
+    "SOCCER": "Football",
 }
 
 CATEGORY_CHART_COLORS = {
@@ -42,6 +44,7 @@ CATEGORY_CHART_COLORS = {
     "HIKE": "#eab308",
     "RIDE": "#8b5cf6",
     "BACKCOUNTRY_SKI": "#06b6d4",
+    "SOCCER": "#22c55e",
 }
 
 # ==============================================================================

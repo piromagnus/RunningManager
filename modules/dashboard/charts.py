@@ -6,7 +6,7 @@ Apache ECharts builders for Dashboard (training load, PMC CTL/ATL/TSB, REDI/ACWR
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import pandas as pd
 
@@ -43,11 +43,27 @@ def build_training_load_option(daily_df: pd.DataFrame, metric_col: str, label: s
     )
 
 
-def build_pmc_option(daily_df: pd.DataFrame, load_col: str = "trimp") -> Dict[str, Any]:
-    """Performance Management Chart (CTL Fitness, ATL Fatigue, TSB Form)."""
+def build_pmc_option(
+    daily_df: pd.DataFrame,
+    load_col: str = "trimp",
+    *,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Performance Management Chart (CTL Fitness, ATL Fatigue, TSB Form).
+
+    Computes EWMA warm-up on the full daily series first, then slices to [start_date, end_date]
+    so short windows (30d/90d) reflect true accumulated CTL/ATL instead of cold-starting at 0.
+    """
     if daily_df.empty or load_col not in daily_df.columns:
         return base_option(title="PMC — CTL / ATL / TSB")
     pmc = compute_ctl_atl_tsb(daily_df, load_col=load_col)
+    if start_date is not None:
+        pmc = pmc[pmc["date"].astype(str) >= str(start_date)]
+    if end_date is not None:
+        pmc = pmc[pmc["date"].astype(str) <= str(end_date)]
+    if pmc.empty:
+        return base_option(title="PMC — CTL / ATL / TSB")
     return dual_axis_chart_option(
         pmc,
         x_col="date",
@@ -59,11 +75,23 @@ def build_pmc_option(daily_df: pd.DataFrame, load_col: str = "trimp") -> Dict[st
     )
 
 
-def build_redi_option(daily_df: pd.DataFrame, load_col: str = "trimp") -> Dict[str, Any]:
-    """REDI slow/fast/balance chart."""
+def build_redi_option(
+    daily_df: pd.DataFrame,
+    load_col: str = "trimp",
+    *,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> Dict[str, Any]:
+    """REDI slow/fast/balance chart (warm-up computed before window slicing)."""
     if daily_df.empty or load_col not in daily_df.columns:
         return base_option(title="REDI")
     redi = compute_redi_load_features(daily_df, load_col=load_col, prefix="load")
+    if start_date is not None:
+        redi = redi[redi["date"].astype(str) >= str(start_date)]
+    if end_date is not None:
+        redi = redi[redi["date"].astype(str) <= str(end_date)]
+    if redi.empty:
+        return base_option(title="REDI")
     return line_chart_option(
         redi,
         x_col="date",

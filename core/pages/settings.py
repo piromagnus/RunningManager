@@ -14,6 +14,14 @@ import streamlit as st
 
 from core.metrics import MetricsEngine
 from core.pages.telemetry_view import render_telemetry_tab
+from core.sports import (
+    CANONICAL_SPORT_ORDER,
+    load_configured_default_sports,
+    resolve_series_sports,
+    serialize_sports_config_value,
+    sort_sport_codes,
+    sport_label,
+)
 from core.ui.components import render_slot_sections, select_athlete
 from persistence.repositories import SettingsRepo
 from utils.coercion import coerce_float, coerce_int
@@ -127,6 +135,17 @@ def _render_coach_and_data_tab(api: Any, athlete_id: str | None) -> None:
             max_value=365,
             value=int(coerce_int(existing.get("stravaSyncDays"), 14)),
         )
+        acts_df = api.store.read_csv("activities.csv")
+        observed_sports = resolve_series_sports(acts_df).tolist() if not acts_df.empty else []
+        sport_options = sort_sport_codes([*CANONICAL_SPORT_ORDER, *observed_sports])
+        cur_default_sports = [s for s in load_configured_default_sports(api) if s in sport_options]
+        selected_default_sports = st.multiselect(
+            "Sports sélectionnés par défaut (Analytics, Dashboard, Activités)",
+            options=sport_options,
+            default=cur_default_sports,
+            format_func=sport_label,
+            help="Les autres sports restent visibles dans l'histogramme « Autres sports filtrés ».",
+        )
         if st.form_submit_button("Enregistrer les réglages", type="primary"):
             payload = dict(existing)
             payload.update(
@@ -138,10 +157,16 @@ def _render_coach_and_data_tab(api: Any, athlete_id: str | None) -> None:
                     "skiEqDistance": ski_dist,
                     "skiEqAscent": ski_asc,
                     "stravaSyncDays": int(strava_days),
+                    "analyticsActivityTypes": serialize_sports_config_value(selected_default_sports),
                 }
             )
             settings_repo.update("coach-1", payload)
-            api.telemetry.track("settings.save_coach", "save", module_id="core")
+            api.telemetry.track(
+                "settings.save_coach",
+                "save",
+                module_id="core",
+                metadata={"default_sports_count": len(selected_default_sports)},
+            )
             st.success("Réglages enregistrés.")
 
     st.markdown("#### Moteur DuckDB + Parquet & Maintenance")

@@ -13,8 +13,9 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from core.ui.components import render_kpi_row, render_slot_sections, select_athlete
-from core.ui.echarts import render_echarts
+from core.sports import build_filtered_out_sports_summary, resolve_series_sports
+from core.ui.components import render_kpi_row, render_slot_sections, select_athlete, select_sports
+from core.ui.echarts import build_filtered_sports_histogram_option, render_echarts
 from modules.analytics.charts import (
     build_category_breakdown_option,
     build_planned_vs_actual_option,
@@ -36,6 +37,14 @@ def render_analytics_page(api: Any) -> None:
     default_end = max_d or today
     default_start = max(min_d or (default_end - dt.timedelta(days=90)), default_end - dt.timedelta(days=90))
 
+    raw_metrics = api.store.read_csv("activities_metrics.csv")
+    ath_metrics = (
+        raw_metrics[raw_metrics["athleteId"].astype(str) == str(athlete_id)].copy()
+        if not raw_metrics.empty and "athleteId" in raw_metrics.columns
+        else pd.DataFrame()
+    )
+    available_sports = resolve_series_sports(ath_metrics).tolist() if not ath_metrics.empty else []
+
     @st.fragment
     def _analytics_body() -> None:
         c1, c2, c3 = st.columns([2, 2, 2])
@@ -44,6 +53,13 @@ def render_analytics_page(api: Any) -> None:
         granularity = c3.radio("Agrégation", ["Semaine", "Jour"], horizontal=True, key="ana_gran")
         api.telemetry.track_value_change(
             "ana_gran", granularity, feature="analytics.granularity_change", module_id="analytics"
+        )
+        selected_sports = select_sports(
+            api,
+            available_sports,
+            key="ana_sports",
+            label="Sports inclus dans les analytics",
+            module_id="analytics",
         )
 
         if start_d > end_d:
@@ -58,7 +74,7 @@ def render_analytics_page(api: Any) -> None:
             df = loader(
                 athlete_id=athlete_id,
                 metric_label=label,
-                selected_types=None,
+                selected_types=selected_sports,
                 start_date=start_d,
                 end_date=end_d,
             )
@@ -152,7 +168,7 @@ def render_analytics_page(api: Any) -> None:
             cat_weekly = svc.activity_category_weekly_breakdown(
                 athlete_id=athlete_id,
                 metric_label=cat_metric[0],
-                selected_types=None,
+                selected_types=selected_sports,
                 start_date=start_d,
                 end_date=end_d,
             )
@@ -164,10 +180,41 @@ def render_analytics_page(api: Any) -> None:
         except Exception as exc:
             st.warning(f"Répartition par catégorie indisponible : {exc}")
 
+        filtered_out = build_filtered_out_sports_summary(
+            ath_metrics,
+            selected_sports,
+            start_date=start_d,
+            end_date=end_d,
+        )
+        if not filtered_out.empty:
+            total_excl = int(filtered_out["count"].sum())
+            total_h = round(float(filtered_out["hours"].sum()), 1)
+            with st.expander(
+                f"Autres sports filtrés ({total_excl} séance(s) · {total_h} h hors sélection)",
+                expanded=True,
+            ):
+                render_echarts(
+                    build_filtered_sports_histogram_option(filtered_out),
+                    height=220,
+                    key="ana_filtered_sports_hist",
+                )
+                st.dataframe(
+                    filtered_out[["label", "count", "hours", "trimp"]].rename(
+                        columns={"label": "Sport", "count": "Séances", "hours": "Heures", "trimp": "TRIMP"}
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
         render_slot_sections(
             api,
             "analytics.sections",
-            {"athlete_id": athlete_id, "start_date": start_d, "end_date": end_d},
+            {
+                "athlete_id": athlete_id,
+                "start_date": start_d,
+                "end_date": end_d,
+                "selected_sports": selected_sports,
+            },
         )
 
     _analytics_body()

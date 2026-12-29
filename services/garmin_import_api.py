@@ -1060,21 +1060,9 @@ class GarminImportService:
 
     @staticmethod
     def _normalize_sport_type(value: str) -> str:
-        key = value.strip().lower().replace("-", "_").replace(" ", "_")
-        categories = {
-            "running": "RUN",
-            "run": "RUN",
-            "trail_running": "TRAIL_RUN",
-            "trail_run": "TRAIL_RUN",
-            "hiking": "HIKE",
-            "walking": "HIKE",
-            "cycling": "RIDE",
-            "road_biking": "RIDE",
-            "mountain_biking": "RIDE",
-            "cross_country_skiing": "BACKCOUNTRY_SKI",
-            "backcountry_skiing": "BACKCOUNTRY_SKI",
-        }
-        return categories.get(key, value.strip().upper())
+        from core.sports import normalize_sport_type
+
+        return normalize_sport_type(value)
 
     def _map_activity_row(
         self,

@@ -12,6 +12,7 @@ import pandas as pd
 import streamlit as st
 
 from core.events import DomainEvent, MetricsRecomputed
+from core.sports import normalize_sport_list, resolve_series_sports
 from core.ui.echarts import render_echarts
 from modules.hr_zones.charts import (
     build_activity_zones_option,
@@ -46,27 +47,57 @@ def render_activity_hr_zones_tab(api: Any, ctx: Dict[str, Any]) -> None:
     st.dataframe(zones_df, use_container_width=True, hide_index=True)
 
 
+def filter_dashboard_hr_zones_df(
+    metrics_df: pd.DataFrame,
+    *,
+    athlete_id: str,
+    start_date: Any = None,
+    end_date: Any = None,
+    selected_sports: Any = None,
+) -> pd.DataFrame:
+    """Filter activities_metrics by athlete, Dashboard time window, and selected sports."""
+    if metrics_df.empty or "athleteId" not in metrics_df.columns:
+        return pd.DataFrame()
+    sub = metrics_df[metrics_df["athleteId"].astype(str) == str(athlete_id)].copy()
+    if sub.empty:
+        return sub
+    if selected_sports is not None:
+        allowed = set(normalize_sport_list(selected_sports))
+        sub = sub[resolve_series_sports(sub).isin(allowed)]
+    if not sub.empty and (start_date is not None or end_date is not None) and "startDate" in sub.columns:
+        dts = pd.to_datetime(sub["startDate"], errors="coerce").dt.normalize()
+        if start_date is not None:
+            sub = sub[dts >= pd.Timestamp(start_date)]
+            dts = dts.loc[sub.index]
+        if end_date is not None:
+            sub = sub[dts <= pd.Timestamp(end_date)]
+    return sub
+
+
 def render_dashboard_hr_zones_tab(api: Any, ctx: Dict[str, Any]) -> None:
-    """Slot `dashboard.tabs`: border & speed evolution across HR zones."""
+    """Slot `dashboard.tabs`: border & speed evolution across HR zones (time & sport filtered)."""
     athlete_id = ctx.get("athlete_id")
     if not athlete_id:
         return
     metrics_df = api.store.read_csv("activities_metrics.csv")
-    if metrics_df.empty or "athleteId" not in metrics_df.columns:
-        st.info("Aucune frontière de zone HR enregistrée pour cet athlète.")
-        return
-    sub = metrics_df[metrics_df["athleteId"].astype(str) == str(athlete_id)].copy()
+    sub = filter_dashboard_hr_zones_df(
+        metrics_df,
+        athlete_id=str(athlete_id),
+        start_date=ctx.get("start_date"),
+        end_date=ctx.get("end_date"),
+        selected_sports=ctx.get("selected_sports"),
+    )
     border_cols = [
         c
         for c in ("hrZone_z1_upper", "hrZone_z2_upper", "hrZone_z3_upper", "hrZone_z4_upper")
         if c in sub.columns
     ]
     if sub.empty or not border_cols:
-        st.info("Aucune frontière de zone HR enregistrée pour cet athlète.")
+        st.info("Aucune frontière de zone HR enregistrée sur cette période / sélection de sports.")
         return
     sub = sub.dropna(subset=border_cols, how="all")
     if sub.empty:
-        st.info("Aucune frontière de zone HR calculée pour cet athlète.")
+        st.info("Aucune frontière de zone HR calculée sur cette période / sélection de sports.")
         return
     render_echarts(build_zone_borders_evolution_option(sub), height=320, key="dash_hrz_borders")
 
@@ -78,8 +109,10 @@ def render_analytics_hr_zones_section(api: Any, ctx: Dict[str, Any]) -> None:
     end_d = ctx.get("end_date")
     if not athlete_id or not start_d or not end_d:
         return
+    selected_sports = ctx.get("selected_sports")
+    cats = normalize_sport_list(selected_sports) if selected_sports is not None else None
     try:
-        weekly = _make_hr_service(api).build_weekly_zone_data(athlete_id, start_d, end_d, categories=None)
+        weekly = _make_hr_service(api).build_weekly_zone_data(athlete_id, start_d, end_d, categories=cats)
     except Exception:
         weekly = pd.DataFrame()
     if weekly is None or weekly.empty:

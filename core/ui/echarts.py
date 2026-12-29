@@ -15,6 +15,7 @@ import pandas as pd
 import streamlit as st
 from streamlit_echarts import st_echarts
 
+from core.sports import SPORT_COLORS_MAP
 from core.ui.downsampling import downsample_dataframe
 
 PALETTE: List[str] = [
@@ -28,15 +29,7 @@ PALETTE: List[str] = [
     "#94A3B8",  # Slate
 ]
 
-SPORT_COLORS: Dict[str, str] = {
-    "TRAIL_RUN": "#F97316",
-    "RUN": "#38BDF8",
-    "HIKE": "#10B981",
-    "RIDE": "#A78BFA",
-    "BACKCOUNTRY_SKI": "#06B6D4",
-    "SWIM": "#60A5FA",
-    "OTHER": "#94A3B8",
-}
+SPORT_COLORS: Dict[str, str] = dict(SPORT_COLORS_MAP)
 
 
 def _clean_val(v: Any) -> Any:
@@ -333,6 +326,40 @@ def dual_axis_chart_option(
                 "data": _clean_list(df[col].tolist()),
             }
         )
+    return opt
+
+
+def build_filtered_sports_histogram_option(
+    filtered_df: pd.DataFrame,
+    *,
+    title: str = "Autres sports filtrés (hors sélection)",
+) -> Dict[str, Any]:
+    """Build a compact colored ECharts bar histogram of excluded sports (activity count)."""
+    opt = base_option(title=title, y_name="Séances", zoom=False, legend=False)
+    if filtered_df.empty or "label" not in filtered_df.columns or "count" not in filtered_df.columns:
+        return opt
+    labels = _clean_list(filtered_df["label"].tolist())
+    opt["xAxis"]["data"] = labels
+    opt["xAxis"]["axisLabel"]["rotate"] = 20 if len(labels) > 4 else 0
+    bars = []
+    for idx, row in filtered_df.reset_index(drop=True).iterrows():
+        sport_code = str(row.get("sport") or "")
+        color = SPORT_COLORS.get(sport_code.upper(), PALETTE[idx % len(PALETTE)])
+        bars.append(
+            {
+                "value": int(row.get("count") or 0),
+                "itemStyle": {"color": color, "borderRadius": [4, 4, 0, 0]},
+            }
+        )
+    opt["series"].append(
+        {
+            "name": "Séances",
+            "type": "bar",
+            "barMaxWidth": 34,
+            "data": bars,
+            "label": {"show": True, "position": "top", "color": "#94A3B8", "fontSize": 11},
+        }
+    )
     return opt
 
 

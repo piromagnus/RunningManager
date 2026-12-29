@@ -9,9 +9,11 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 from dotenv import load_dotenv
+
+from core.sports import DEFAULT_ANALYTICS_SPORTS, parse_sports_config_value
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,7 @@ class Config:
     garmin_password: Optional[str] = None
     garmin_domain: str = "garmin.com"
     garmin_token_store: Optional[Path] = None
+    default_analytics_sports: Tuple[str, ...] = DEFAULT_ANALYTICS_SPORTS
 
     @property
     def duckdb_path(self) -> Path:
@@ -76,6 +79,9 @@ def load_config(env_path: Optional[Path] = None) -> Config:
 
     garmin_domain = (os.getenv("GARMIN_DOMAIN") or "garmin.com").strip().lower() or "garmin.com"
     garmin_token_store = _parse_optional_path(os.getenv("GARMIN_TOKEN_STORE")) or (data_dir / "garmin_tokens")
+    default_analytics_sports = tuple(
+        parse_sports_config_value(os.getenv("DEFAULT_ANALYTICS_SPORTS"), fallback=DEFAULT_ANALYTICS_SPORTS)
+    )
 
     return Config(
         strava_client_id=os.getenv("STRAVA_CLIENT_ID"),
@@ -94,6 +100,7 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         garmin_password=os.getenv("GARMIN_PASSWORD"),
         garmin_domain=garmin_domain,
         garmin_token_store=garmin_token_store,
+        default_analytics_sports=default_analytics_sports,
     )
 
 

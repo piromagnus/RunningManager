@@ -13,6 +13,8 @@ import streamlit as st
 
 from core.events import DomainEvent, MetricsRecomputed
 from core.metrics.physiological import add_hr_reserve, estimate_hrr_duration_envelope
+from core.sports import normalize_sport_list, resolve_series_sports
+from core.time import parse_timestamps_series
 from core.ui.echarts import render_echarts, scatter_chart_option
 from modules.speed_profile.charts import build_hr_vs_speed_option, build_speed_profile_curve_option
 from services.speed_profile_service import SpeedProfileService
@@ -38,17 +40,55 @@ def render_activity_speed_profile_tab(api: Any, ctx: Dict[str, Any]) -> None:
         render_echarts(build_hr_vs_speed_option(scatter_src), height=320, key=f"sp_hr_{activity_id}")
 
 
+def filter_dashboard_speed_activities_df(
+    acts_df: pd.DataFrame,
+    *,
+    athlete_id: str,
+    start_date: Any = None,
+    end_date: Any = None,
+    selected_sports: Any = None,
+) -> pd.DataFrame:
+    """Filter activities by athlete, Dashboard time window, and canonical selected sports."""
+    if acts_df.empty:
+        return pd.DataFrame()
+    acts = acts_df.copy()
+    if "athleteId" in acts.columns:
+        acts = acts[acts["athleteId"].astype(str) == str(athlete_id)].copy()
+    if acts.empty:
+        return acts
+    acts["sportType"] = resolve_series_sports(acts)
+    if selected_sports is not None:
+        allowed = set(normalize_sport_list(selected_sports))
+        acts = acts[acts["sportType"].isin(allowed)]
+    if not acts.empty and (start_date is not None or end_date is not None):
+        ts_col = "startTimeUtc" if "startTimeUtc" in acts.columns else "startTime"
+        if ts_col in acts.columns:
+            ts = parse_timestamps_series(acts[ts_col])
+            act_dates = ts.dt.tz_convert(None).dt.normalize() if ts.dt.tz is not None else ts.dt.normalize()
+            if start_date is not None:
+                acts = acts[act_dates >= pd.Timestamp(start_date)]
+                act_dates = act_dates.loc[acts.index]
+            if end_date is not None:
+                acts = acts[act_dates <= pd.Timestamp(end_date)]
+    return acts
+
+
 def render_dashboard_speed_profile_tab(api: Any, ctx: Dict[str, Any]) -> None:
-    """Slot `dashboard.tabs`: multi-activity HR vs Speed & HRR endurance envelope."""
+    """Slot `dashboard.tabs`: multi-activity HR vs Speed & HRR endurance envelope (time & sport filtered)."""
     athlete_id = ctx.get("athlete_id")
     if not athlete_id:
         return
-    acts = api.store.read_csv("activities.csv")
+    raw_acts = api.store.read_csv("activities.csv")
+    acts = filter_dashboard_speed_activities_df(
+        raw_acts,
+        athlete_id=str(athlete_id),
+        start_date=ctx.get("start_date"),
+        end_date=ctx.get("end_date"),
+        selected_sports=ctx.get("selected_sports"),
+    )
     if acts.empty:
-        st.info("Aucune activité disponible.")
+        st.info("Aucune activité disponible sur cette période / sélection de sports.")
         return
-    if "athleteId" in acts.columns:
-        acts = acts[acts["athleteId"].astype(str) == str(athlete_id)].copy()
 
     # Compute average speed for scatter
     acts["speedKmh"] = pd.to_numeric(acts.get("distanceKm"), errors="coerce") / (

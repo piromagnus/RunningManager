@@ -14,6 +14,11 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import streamlit as st
 
 from core.modules.contract import SlotContribution
+from core.sports import (
+    load_configured_default_sports,
+    sort_sport_codes,
+    sport_label,
+)
 
 
 def _telemetry() -> Optional[Any]:
@@ -159,6 +164,42 @@ def select_athlete(api: Any, *, key: str = "global_athlete_id") -> Optional[str]
         if tel is not None:
             tel.track("athlete.select", "change", athlete_id=chosen_id, metadata={"prev_id": str(prev_id)})
     return chosen_id
+
+
+def select_sports(
+    api: Any,
+    available_sports: Sequence[str],
+    *,
+    key: str,
+    label: str = "Sports inclus",
+    module_id: str = "core",
+    default_sports: Optional[Sequence[str]] = None,
+) -> list[str]:
+    """Unified canonical sport multiselect defaulting to configured analytics sports."""
+    options = sort_sport_codes(available_sports)
+    if not options:
+        return []
+    configured = list(default_sports) if default_sports is not None else load_configured_default_sports(api)
+    defaults = [s for s in options if s in set(configured)]
+    if not defaults:
+        defaults = list(options)
+    chosen = st.multiselect(
+        label,
+        options=options,
+        default=defaults,
+        format_func=sport_label,
+        key=key,
+    )
+    tel = getattr(api, "telemetry", None)
+    if tel is not None:
+        tel.track_value_change(
+            key,
+            tuple(chosen),
+            feature="sports.filter_change",
+            module_id=module_id,
+            metadata={"count": len(chosen)},
+        )
+    return list(chosen)
 
 
 def render_slot_tabs(

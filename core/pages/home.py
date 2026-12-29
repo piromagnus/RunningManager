@@ -88,5 +88,6 @@ def render_home_page(api: Any) -> None:
                 "STRAVA_CLIENT_ID": redact(cfg.strava_client_id),
                 "STRAVA_REDIRECT_URI": cfg.strava_redirect_uri or "",
                 "GARMIN_DOMAIN": cfg.garmin_domain,
+                "DEFAULT_ANALYTICS_SPORTS": list(cfg.default_analytics_sports),
             }
         )

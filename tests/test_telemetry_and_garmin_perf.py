@@ -326,6 +326,9 @@ def test_shift_left_echarts_call_signatures_valid_across_repo() -> None:
         "line_chart_option": inspect.signature(echarts.line_chart_option),
         "bar_chart_option": inspect.signature(echarts.bar_chart_option),
         "scatter_chart_option": inspect.signature(echarts.scatter_chart_option),
+        "build_filtered_sports_histogram_option": inspect.signature(
+            echarts.build_filtered_sports_histogram_option
+        ),
         "render_echarts": inspect.signature(echarts.render_echarts),
     }
 

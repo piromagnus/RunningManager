@@ -962,26 +962,9 @@ class MetricsComputationService:
 
     @staticmethod
     def _normalize_category(sport_type: str) -> str:
-        st_lower = sport_type.lower()
-        if st_lower in {"run", "running"}:
-            return "RUN"
-        if st_lower in {"trailrun", "trail_running", "trail run"}:
-            return "TRAIL_RUN"
-        if st_lower in {"hike", "hiking"}:
-            return "HIKE"
-        if st_lower in {"ride", "virtualride", "virtual_ride", "virtual ride", "cycling", "bike", "biking"}:
-            return "RIDE"
-        if st_lower in {
-            "backcountryski",
-            "backcountry_ski",
-            "backcountry ski",
-            "ski_touring",
-            "skitouring",
-            "ski touring",
-            "ski tour",
-        } or ("ski" in st_lower and any(key in st_lower for key in ("backcountry", "touring"))):
-            return "BACKCOUNTRY_SKI"
-        return "OTHER"
+        from core.sports import normalize_sport_type
+
+        return normalize_sport_type(sport_type)
 
     @staticmethod
     def _compute_trimp(

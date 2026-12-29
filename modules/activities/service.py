@@ -11,6 +11,7 @@ from typing import List, Optional, Sequence, Set
 
 import pandas as pd
 
+from core.sports import normalize_sport_list, normalize_sport_type, sort_sport_codes
 from core.storage.duckdb_store import DuckDBStore
 from core.time import parse_timestamps_series
 
@@ -116,6 +117,7 @@ class FastActivityFeedService:
         df = self.store.query_df(sql, [str(athlete_id)])
         if df.empty:
             return df
+        df["sportType"] = df["sportType"].map(normalize_sport_type)
         if "startTime" in df.columns and df["startTimeUtc"].isna().any():
             missing = df["startTimeUtc"].isna() & df["startTime"].notna()
             if missing.any():
@@ -173,7 +175,8 @@ class FastActivityFeedService:
         if query.strip():
             mask &= df["name"].astype(str).str.contains(query.strip(), case=False, na=False)
         if sport_types:
-            mask &= df["sportType"].isin(sport_types)
+            allowed = set(normalize_sport_list(sport_types))
+            mask &= df["sportType"].map(normalize_sport_type).isin(allowed)
         if distance_range is not None:
             mask &= df["distanceKm"].fillna(0.0).between(distance_range[0], distance_range[1])
         if ascent_range is not None:
@@ -201,4 +204,4 @@ class FastActivityFeedService:
             """,
             [str(athlete_id)],
         )
-        return df["st"].tolist() if not df.empty else []
+        return sort_sport_codes(df["st"].tolist()) if not df.empty else []

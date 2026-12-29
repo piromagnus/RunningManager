@@ -10,6 +10,7 @@ from typing import Any, Dict, List
 
 import pandas as pd
 
+from core.sports import sport_label
 from core.ui.echarts import PALETTE, SPORT_COLORS, bar_chart_option, base_option
 
 
@@ -63,11 +64,11 @@ def build_category_breakdown_option(
         .sort_values(x_col)
     )
     cats: List[str] = [c for c in piv.columns if c != x_col]
-    colors = [SPORT_COLORS.get(str(c), PALETTE[i % len(PALETTE)]) for i, c in enumerate(cats)]
+    colors = [SPORT_COLORS.get(str(c).upper(), PALETTE[i % len(PALETTE)]) for i, c in enumerate(cats)]
     return bar_chart_option(
         piv,
         x_col=x_col,
-        y_cols=[(c, str(c)) for c in cats],
+        y_cols=[(c, sport_label(str(c))) for c in cats],
         title=f"Répartition par type d'activité — {metric_label}",
         y_name=metric_label,
         stacked=True,

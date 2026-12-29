@@ -10,9 +10,10 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
+from core.sports import normalize_sport_list, resolve_series_sports, sport_label
 from persistence.csv_storage import CsvStorage
 from persistence.repositories import LinksRepo, SettingsRepo, WeeklyMetricsRepo
-from utils.constants import CATEGORY_BREAKDOWN_STACK_ORDER, CATEGORY_LABELS_FR
+from utils.constants import CATEGORY_BREAKDOWN_STACK_ORDER
 from utils.metrics_formulas import compute_trimp_hr_reserve_from_profile
 
 
@@ -206,11 +207,10 @@ class AnalyticsService:
 
         if not acts_df.empty:
             acts_df = acts_df[acts_df.get("athleteId") == athlete_id].copy()
-            if selected_types:
-                acts_df["category"] = (
-                    acts_df.get("category", pd.Series(dtype=str)).astype(str).str.upper()
-                )
-                acts_df = acts_df[acts_df["category"].isin([s.upper() for s in selected_types])]
+            acts_df["category"] = resolve_series_sports(acts_df)
+            if selected_types is not None:
+                allowed = set(normalize_sport_list(selected_types))
+                acts_df = acts_df[acts_df["category"].isin(allowed)]
             acts_df["date"] = pd.to_datetime(
                 acts_df.get("startDate"), errors="coerce"
             ).dt.normalize()
@@ -416,11 +416,10 @@ class AnalyticsService:
 
         if not acts_df.empty:
             acts_df = acts_df[acts_df.get("athleteId") == athlete_id].copy()
-            if selected_types:
-                acts_df["category"] = (
-                    acts_df.get("category", pd.Series(dtype=str)).astype(str).str.upper()
-                )
-                acts_df = acts_df[acts_df["category"].isin([s.upper() for s in selected_types])]
+            acts_df["category"] = resolve_series_sports(acts_df)
+            if selected_types is not None:
+                allowed = set(normalize_sport_list(selected_types))
+                acts_df = acts_df[acts_df["category"].isin(allowed)]
             acts_df["date"] = pd.to_datetime(
                 acts_df.get("startDate"), errors="coerce"
             ).dt.normalize()
@@ -570,11 +569,10 @@ class AnalyticsService:
         if acts_df.empty:
             return acts_df
 
-        if selected_types:
-            acts_df["category"] = (
-                acts_df.get("category", pd.Series(dtype=str)).astype(str).str.upper()
-            )
-            acts_df = acts_df[acts_df["category"].isin([s.upper() for s in selected_types])]
+        acts_df["category"] = resolve_series_sports(acts_df)
+        if selected_types is not None:
+            allowed = set(normalize_sport_list(selected_types))
+            acts_df = acts_df[acts_df["category"].isin(allowed)]
         acts_df["date"] = pd.to_datetime(acts_df.get("startDate"), errors="coerce").dt.normalize()
         acts_df = acts_df[
             (acts_df["date"] >= pd.Timestamp(start_date))
@@ -604,16 +602,14 @@ class AnalyticsService:
         if metric_label == "Time":
             acts_df["metric_value"] = acts_df["metric_value"].apply(self.seconds_to_hours)
 
-        acts_df["category"] = acts_df.get("category", pd.Series(dtype=str)).astype(str).str.upper()
+        acts_df["category"] = resolve_series_sports(acts_df)
         return acts_df
 
     @staticmethod
     def _category_stack_metadata(df: pd.DataFrame) -> pd.DataFrame:
         order_map = {cat: idx for idx, cat in enumerate(CATEGORY_BREAKDOWN_STACK_ORDER)}
         out = df.copy()
-        out["category_label"] = out["category"].map(
-            lambda key: CATEGORY_LABELS_FR.get(str(key), str(key))
-        )
+        out["category_label"] = out["category"].map(lambda key: sport_label(str(key)))
         out["category_order"] = out["category"].map(
             lambda key: order_map.get(str(key), len(CATEGORY_BREAKDOWN_STACK_ORDER))
         )
