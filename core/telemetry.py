@@ -106,6 +106,21 @@ FEATURE_CATALOG: Tuple[FeatureSpec, ...] = (
     # Speed Profile
     FeatureSpec("tab.activity.detail.tabs.speed_profile", "speed_profile", "Profil vitesse activité", "tab"),
     FeatureSpec("tab.dashboard.tabs.speed_profile", "speed_profile", "Profil vitesse & %HRR (Dashboard)", "tab"),
+    # Climbs & Descents
+    FeatureSpec("page.climbs", "climbs", "Montées, Descentes & Classement", "page"),
+    FeatureSpec("tab.activity.detail.tabs.climbs", "climbs", "Onglet Montées & Descentes activité", "tab"),
+    FeatureSpec("climbs.exclude_toggle", "climbs", "Exclure/Restaurer segment du classement", "action"),
+    FeatureSpec("climbs.recompute", "climbs", "Recalculer montées/descentes", "action"),
+    # Similar Activities & Progression
+    FeatureSpec("page.similar_activities", "similar_activities", "Activités similaires & Progression", "page"),
+    FeatureSpec(
+        "tab.activity.detail.tabs.similar_activities",
+        "similar_activities",
+        "Onglet Activités similaires",
+        "tab",
+    ),
+    FeatureSpec("similar.mode_change", "similar_activities", "Changer mode similarité", "action"),
+    FeatureSpec("similar.recompute_fingerprints", "similar_activities", "Recalculer empreintes GPS", "action"),
     # Planner
     FeatureSpec("page.planner", "planner", "Page Planner hebdomadaire", "page"),
     FeatureSpec("page.session_detail", "planner", "Détail séance planifiée", "page"),

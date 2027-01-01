@@ -182,6 +182,10 @@ def test_shift_left_every_module_and_interactive_ui_has_telemetry_coverage() -> 
         repo_root / "modules/planner/slots.py",
         repo_root / "modules/race_pacing/page.py",
         repo_root / "modules/race_pacing/slots.py",
+        repo_root / "modules/climbs/page.py",
+        repo_root / "modules/climbs/slots.py",
+        repo_root / "modules/similar_activities/page.py",
+        repo_root / "modules/similar_activities/slots.py",
         repo_root / "modules/integrations_garmin/slots.py",
         repo_root / "modules/integrations_strava/slots.py",
     ]

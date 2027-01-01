@@ -40,6 +40,8 @@ def render_home_page(api: Any) -> None:
         ("dashboard", "📊 Dashboard"),
         ("activities", "🏃 Activités"),
         ("analytics", "📈 Analytics"),
+        ("climbs", "🧗 Montées"),
+        ("similar_activities", "🔄 Similaires"),
         ("planner", "📅 Planner"),
         ("race_pacing", "⛰️ Race Pacing"),
         ("settings", "⚙️ Settings"),

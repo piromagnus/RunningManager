@@ -70,6 +70,8 @@ _MOBILE_NAV_LABELS: Dict[str, str] = {
     "dashboard": "📊 Dash",
     "activities": "🏃 Act.",
     "analytics": "📈 Stats",
+    "climbs": "🧗 Mont.",
+    "similar_activities": "🔄 Simil.",
     "planner": "📅 Plan",
     "race_pacing": "⛰️ Pace",
     "athlete": "👤 Profil",

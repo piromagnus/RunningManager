@@ -21,5 +21,7 @@ Each module under `modules/<id>/` is self-contained, declares a `MANIFEST` in `m
 | `race_pacing` | `coaching` | Race Pacing | Injects Replan action, Pacing comparison tab |
 | `hr_zones` | `analysis` | — | Injects HR Zones tabs/section + `MetricsRecomputed` hook |
 | `speed_profile` | `analysis` | — | Injects Speed Profile & HRR tabs + `MetricsRecomputed` hook |
+| `climbs` | `analysis` | Montées | Climb/descent prominence segmentation (`m+/h`, `m-/h`), uphill VMA, per-sport ranking & exclusions; injects `activity.detail.tabs` + hooks |
+| `similar_activities` | `analysis` | Similaires | Geo route fingerprinting (Chamfer/corridor) + terrain/effort matching + longitudinal progression (`EF`, `Iso-FC`, `Pa:HR`, Theil-Sen); injects `activity.detail.tabs` + hook |
 | `integrations_strava` | `integration` | — | Injects Strava archive & API sync into `settings.integrations` |
 | `integrations_garmin` | `integration` | — | Injects Garmin archive & API sync into `settings.integrations` |

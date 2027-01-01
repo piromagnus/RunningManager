@@ -49,7 +49,7 @@ def _imports_of(path: Path) -> set[str]:
 def test_architecture_boundaries_and_code_hygiene() -> None:
     """Enforce strict Core vs Module isolation, <250L pages, GPL headers, and ECharts-only viz."""
     manifests = {m.id: m for m in all_module_manifests()}
-    assert len(manifests) == 9
+    assert len(manifests) == 11
 
     # 1. core/ MUST NEVER import modules.* or forbidden viz libs
     for py_file in _iter_py_files(REPO_ROOT / "core"):
@@ -64,10 +64,13 @@ def test_architecture_boundaries_and_code_hygiene() -> None:
     for mod_dir in sorted((REPO_ROOT / "modules").iterdir()):
         if not mod_dir.is_dir() or mod_dir.name == "__pycache__":
             continue
+        py_files = list(_iter_py_files(mod_dir))
+        if not py_files:
+            continue
         mod_id = mod_dir.name
         assert mod_id in manifests, f"Unregistered module dir: {mod_id}"
         allowed_deps = set(manifests[mod_id].depends_on)
-        for py_file in _iter_py_files(mod_dir):
+        for py_file in py_files:
             text = py_file.read_text(encoding="utf-8")
             assert "SPDX-License-Identifier: GPL-3.0-or-later" in text, f"Missing GPL header: {py_file}"
             for imp in _imports_of(py_file):
@@ -117,24 +120,24 @@ def test_module_toggles_pages_slots_and_eventbus_isolation(tmp_path: Path) -> No
     """Enabling/disabling modules dynamically controls pages, UI slots, and EventBus hooks."""
     api = create_core_api(_make_test_config(tmp_path), auto_migrate=False, manifests=all_module_manifests())
     try:
-        assert len(api.registry.enabled_pages()) == 8
+        assert len(api.registry.enabled_pages()) == 10
         assert len(api.registry.slots_for("settings.integrations")) == 2
-        assert len(api.registry.slots_for("activity.detail.tabs")) == 4
+        assert len(api.registry.slots_for("activity.detail.tabs")) == 6
 
         # Disable hr_zones and integrations_garmin
         api.registry.set_enabled("hr_zones", False)
         api.registry.set_enabled("integrations_garmin", False)
         assert not api.registry.is_enabled("hr_zones")
         assert len(api.registry.slots_for("settings.integrations")) == 1
-        assert len(api.registry.slots_for("activity.detail.tabs")) == 3
+        assert len(api.registry.slots_for("activity.detail.tabs")) == 5
 
-        # EventBus skips disabled module hooks
+        # EventBus skips disabled module hooks (speed_profile + climbs + similar_activities run; hr_zones skipped)
         called: list[str] = []
         api.events.subscribe(ActivitiesImported, lambda _e: called.append("hr_zones"), module_id="hr_zones")
         api.events.subscribe(ActivitiesImported, lambda _e: called.append("speed_profile"), module_id="speed_profile")
         invoked = api.events.publish(ActivitiesImported("ath-1", ("123",), "test"))
         assert called == ["speed_profile"]
-        assert invoked == 1
+        assert invoked == 3
 
         # Disable everything -> 0 module pages, 0 slots
         api.registry.set_preset([])

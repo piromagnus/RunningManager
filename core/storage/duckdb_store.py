@@ -46,6 +46,7 @@ TABLE_FILE_MAP: Dict[str, str] = {
     "races.csv": "races",
     "race-pacing-link.csv": "race_pacing_link",
     "activity_metadata_state.csv": "activity_metadata_state",
+    "climb_exclusions.csv": "climb_exclusions",
 }
 
 REVERSE_TABLE_FILE_MAP: Dict[str, str] = {v: k for k, v in TABLE_FILE_MAP.items()}
@@ -57,6 +58,8 @@ PARQUET_DATASETS: Dict[str, str] = {
     "laps": "laps",
     "hr_zones": "hr_zones",
     "speed_profil": "speed_profil",
+    "climbs": "climbs",
+    "route_fingerprints": "route_fingerprints",
 }
 
 # Tables excluded from portable CSV exports (contain secrets)
