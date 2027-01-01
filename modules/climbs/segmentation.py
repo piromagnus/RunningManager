@@ -4,13 +4,16 @@ SPDX-License-Identifier: GPL-3.0-or-later
 Climb/descent segmentation and vertical performance metrics for
 BACKCOUNTRY_SKI, TRAIL_RUN, HIKE, and RIDE activities.
 
-Pipeline: GPS/Haversine distance -> barometric spike filter -> centered
-rolling-median smoothing -> uniform 10 m distance grid -> scipy find_peaks
-(prominence) for macro summits/valleys -> grade-threshold boundary trimming
-(strips flat approach/plateau tails without splitting internal micro-dips) ->
-cumulative smoothed D+/D- & per-segment vertical metrics (moving & elapsed VAM,
-grade, %HRR, cardiac efficiency, Minetti speed-eq, cycling W/kg, anomaly flags)
--> grouped uphill VMA estimation (Trail+Rando pooled; Ride & Skimo separate).
+Pipeline: GPS/Haversine distance -> barometric spike filter -> spatial-scale
+centered rolling-median smoothing -> uniform 10 m distance grid -> 3-stage
+hybrid segmentation:
+  1. Fine prominence extrema detection (captures rolling hills & climbs >= 98% D+)
+  2. Grade-preserving hierarchical merge (absorbs internal micro-dips/replats
+     inside macro climbs without merging across long flat valleys)
+  3. Step-budgeted grade-threshold edge trimming (strips flat valley approaches
+     and summit plateaus for sharp avgGrade/VAM while capping trim D+ loss <= 2%)
+-> cumulative smoothed D+/D- & per-segment vertical metrics -> 3-group uphill
+VMA estimation (Trail+Rando pooled; Ride & Skimo separate).
 """
 
 from __future__ import annotations
@@ -41,48 +44,60 @@ VMA_GROUP_LABELS: Dict[str, str] = {
 
 SPORT_CLIMB_PARAMS: Dict[str, Dict[str, float]] = {
     "BACKCOUNTRY_SKI": {
-        "smooth_s": 30.0,
-        "prominence_m": 50.0,
-        "min_gain_m": 30.0,
-        "min_dist_m": 100.0,
+        "smooth_s": 20.0,
+        "prominence_m": 10.0,
+        "merge_dip_m": 50.0,
+        "merge_gap_m": 600.0,
+        "min_gain_m": 15.0,
+        "min_dist_m": 80.0,
         "trim_grade": 0.05,
         "grade_window_m": 100.0,
+        "trim_max_loss_frac": 0.02,
         "pause_kmh": 1.5,
         "max_grade": 0.60,
         "vam_low": 150.0,
         "vam_high": 1000.0,
     },
     "TRAIL_RUN": {
-        "smooth_s": 20.0,
-        "prominence_m": 30.0,
-        "min_gain_m": 20.0,
-        "min_dist_m": 80.0,
+        "smooth_s": 15.0,
+        "prominence_m": 7.0,
+        "merge_dip_m": 30.0,
+        "merge_gap_m": 500.0,
+        "min_gain_m": 10.0,
+        "min_dist_m": 60.0,
         "trim_grade": 0.04,
         "grade_window_m": 100.0,
+        "trim_max_loss_frac": 0.02,
         "pause_kmh": 1.5,
         "max_grade": 0.50,
         "vam_low": 200.0,
         "vam_high": 1800.0,
     },
     "HIKE": {
-        "smooth_s": 30.0,
-        "prominence_m": 40.0,
-        "min_gain_m": 25.0,
-        "min_dist_m": 100.0,
+        "smooth_s": 22.0,
+        "prominence_m": 9.0,
+        "merge_dip_m": 40.0,
+        "merge_gap_m": 600.0,
+        "min_gain_m": 12.0,
+        "min_dist_m": 80.0,
         "trim_grade": 0.04,
         "grade_window_m": 100.0,
+        "trim_max_loss_frac": 0.02,
         "pause_kmh": 1.0,
         "max_grade": 0.60,
         "vam_low": 100.0,
         "vam_high": 1000.0,
     },
     "RIDE": {
-        "smooth_s": 15.0,
-        "prominence_m": 50.0,
-        "min_gain_m": 30.0,
-        "min_dist_m": 300.0,
+        "smooth_s": 6.0,
+        "prominence_m": 4.0,
+        "merge_dip_m": 35.0,
+        "merge_gap_m": 700.0,
+        "min_gain_m": 5.0,
+        "min_dist_m": 60.0,
         "trim_grade": 0.025,
-        "grade_window_m": 200.0,
+        "grade_window_m": 150.0,
+        "trim_max_loss_frac": 0.02,
         "pause_kmh": 2.0,
         "max_grade": 0.25,
         "vam_low": 200.0,
@@ -264,6 +279,107 @@ def _resample_to_distance_grid(
     return grid, out
 
 
+def _merge_same_sign_spans(spans: list[list[Any]]) -> list[list[Any]]:
+    """Collapse consecutive spans that share the same climb/descent direction."""
+    if not spans:
+        return []
+    merged: list[list[Any]] = [spans[0][:]]
+    for span in spans[1:]:
+        if span[2] == merged[-1][2]:
+            merged[-1][1] = span[1]
+        else:
+            merged.append(span[:])
+    return merged
+
+
+def _merge_hierarchical_spans(
+    grid_m: np.ndarray,
+    grid_elev: np.ndarray,
+    critical_idx: list[int],
+    *,
+    merge_dip_m: float,
+    merge_gap_m: float,
+    trim_grade: float,
+    min_gain_m: float,
+) -> list[Tuple[int, int, bool]]:
+    """Build macro climb/descent spans from fine prominence extrema.
+
+    1. Forms elementary monotonic spans between consecutive extrema.
+    2. Absorbs internal micro-dips inside macro climbs when the dip is small
+       (<= merge_dip_m, <= 45% of max adjacent climb), short (<= merge_gap_m
+       and <= 40% of combined climb length), AND the merged climb keeps
+       avgGrade >= trim_grade (so climbs never merge across long flat valleys).
+    3. Absorbs sub-threshold micro-bumps (< min_gain_m) inside macro descents.
+    """
+    spans: list[list[Any]] = []
+    for ci in range(len(critical_idx) - 1):
+        i0 = critical_idx[ci]
+        i1 = critical_idx[ci + 1]
+        if i1 <= i0:
+            continue
+        de = float(grid_elev[i1] - grid_elev[i0])
+        if abs(de) < 1e-6:
+            continue
+        spans.append([i0, i1, de > 0.0])
+
+    spans = _merge_same_sign_spans(spans)
+
+    changed = True
+    while changed and len(spans) >= 3:
+        changed = False
+        i = 0
+        out: list[list[Any]] = []
+        while i < len(spans):
+            if i + 2 < len(spans):
+                a0, a1, a_climb = spans[i]
+                b0, b1, b_climb = spans[i + 1]
+                c0, c1, c_climb = spans[i + 2]
+
+                # Climb + micro-dip + Climb -> single macro climb
+                if a_climb and (not b_climb) and c_climb:
+                    c1_gain = float(grid_elev[a1] - grid_elev[a0])
+                    c2_gain = float(grid_elev[c1] - grid_elev[c0])
+                    c1_dist = float(grid_m[a1] - grid_m[a0])
+                    c2_dist = float(grid_m[c1] - grid_m[c0])
+                    d_loss = float(grid_elev[b0] - grid_elev[b1])
+                    d_dist = float(grid_m[b1] - grid_m[b0])
+                    merged_dist = float(grid_m[c1] - grid_m[a0])
+                    merged_net = float(grid_elev[c1] - grid_elev[a0])
+                    merged_grade = merged_net / max(merged_dist, 1.0)
+                    if (
+                        d_loss <= merge_dip_m
+                        and d_dist <= min(merge_gap_m, 0.40 * (c1_dist + c2_dist))
+                        and d_loss <= 0.45 * max(c1_gain, c2_gain)
+                        and merged_grade >= trim_grade
+                    ):
+                        out.append([a0, c1, True])
+                        i += 3
+                        changed = True
+                        continue
+
+                # Descent + tiny sub-threshold bump (< min_gain_m) + Descent -> single descent
+                if (not a_climb) and b_climb and (not c_climb):
+                    b_gain = float(grid_elev[b1] - grid_elev[b0])
+                    b_dist = float(grid_m[b1] - grid_m[b0])
+                    merged_dist = float(grid_m[c1] - grid_m[a0])
+                    merged_net = float(grid_elev[a0] - grid_elev[c1])
+                    if (
+                        b_gain < min_gain_m
+                        and b_dist <= merge_gap_m
+                        and merged_net / max(merged_dist, 1.0) >= trim_grade
+                    ):
+                        out.append([a0, c1, False])
+                        i += 3
+                        changed = True
+                        continue
+
+            out.append(spans[i])
+            i += 1
+        spans = _merge_same_sign_spans(out)
+
+    return [(int(s[0]), int(s[1]), bool(s[2])) for s in spans]
+
+
 def _trim_macro_segment_bounds(
     grid_m: np.ndarray,
     grid_elev: np.ndarray,
@@ -275,28 +391,39 @@ def _trim_macro_segment_bounds(
     grade_window_m: float,
     min_gain_m: float,
     min_dist_m: float,
-    max_loss_frac: float = 0.15,
+    max_loss_frac: float = 0.02,
 ) -> Tuple[int, int]:
-    """Trim leading/trailing flat tails from an Algo 1 prominence span [i0, i1].
+    """Step-budgeted grade-threshold edge trimming for a macro span [i0, i1].
 
-    Uses Algo 2's local smoothed grade threshold ONLY on the outer edges so
-    flat valley approaches and summit plateaus are stripped for accurate slope
-    and VAM, while internal micro-replats/micro-dips never split the segment.
-    Falls back to (i0, i1) if trimming would lose > max_loss_frac of elevation
-    change or drop below min_gain_m / min_dist_m.
+    Advances the start and pulls back the end past flat approaches/plateaus
+    (local grade < trim_grade) while enforcing a strict cumulative D+/D- loss
+    budget (<= max_loss_frac of segment gain). Unlike all-or-nothing aborting,
+    stopping at the exact budget boundary strips 100% of dead-flat approaches
+    while guaranteeing >= 98% vertical gain retention.
     """
     if i1 - i0 <= 2 or trim_grade <= 0.0:
         return i0, i1
     step = float(grid_m[1] - grid_m[0]) if len(grid_m) > 1 else _GRID_STEP_M
     w = max(1, int(round(grade_window_m / max(step, 1.0))))
-    orig_delta = abs(float(grid_elev[i1] - grid_elev[i0]))
-    if orig_delta < min_gain_m:
+    seg_diffs = np.diff(grid_elev[i0 : i1 + 1])
+    orig_cum = (
+        float(seg_diffs[seg_diffs > 0.0].sum())
+        if is_climb
+        else float((-seg_diffs[seg_diffs < 0.0]).sum())
+    )
+    orig_net = abs(float(grid_elev[i1] - grid_elev[i0]))
+    orig_mag = max(orig_cum, orig_net)
+    if orig_mag < min_gain_m:
         return i0, i1
+
+    budget = max(0.5, orig_mag * max_loss_frac)
+    start_budget = budget * 0.6
 
     t0 = i0
     t1 = i1
 
-    # Advance start inward past flat leading approach
+    # Advance start inward past flat leading approach within budget
+    lost_start = 0.0
     while t0 < t1 - 1:
         hi = min(t0 + w, t1)
         dd = float(grid_m[hi] - grid_m[t0])
@@ -304,9 +431,16 @@ def _trim_macro_segment_bounds(
         g = de / dd if dd > 0.0 else 0.0
         if (is_climb and g >= trim_grade) or ((not is_climb) and g <= -trim_grade):
             break
+        step_de = float(grid_elev[t0 + 1] - grid_elev[t0])
+        step_loss = max(0.0, step_de) if is_climb else max(0.0, -step_de)
+        if lost_start + step_loss > start_budget:
+            break
+        lost_start += step_loss
         t0 += 1
 
-    # Pull end inward past flat trailing plateau/runout
+    # Pull end inward past flat trailing plateau/runout within remaining budget
+    rem_budget = max(0.0, budget - lost_start)
+    lost_end = 0.0
     while t1 > t0 + 1:
         lo = max(t1 - w, t0)
         dd = float(grid_m[t1] - grid_m[lo])
@@ -314,20 +448,14 @@ def _trim_macro_segment_bounds(
         g = de / dd if dd > 0.0 else 0.0
         if (is_climb and g >= trim_grade) or ((not is_climb) and g <= -trim_grade):
             break
+        step_de = float(grid_elev[t1] - grid_elev[t1 - 1])
+        step_loss = max(0.0, step_de) if is_climb else max(0.0, -step_de)
+        if lost_end + step_loss > rem_budget:
+            break
+        lost_end += step_loss
         t1 -= 1
 
-    if t1 <= t0:
-        return i0, i1
-
-    new_dist = float(grid_m[t1] - grid_m[t0])
-    new_delta = (
-        float(grid_elev[t1] - grid_elev[t0])
-        if is_climb
-        else float(grid_elev[t0] - grid_elev[t1])
-    )
-    if new_dist < min_dist_m or new_delta < min_gain_m:
-        return i0, i1
-    if new_delta < orig_delta * (1.0 - max_loss_frac):
+    if t1 <= t0 or float(grid_m[t1] - grid_m[t0]) < min_dist_m:
         return i0, i1
     return t0, t1
 
@@ -443,34 +571,51 @@ def segment_climbs_and_descents(
     if len(critical_idx) < 2:
         return _empty_segments(activity_id, sport)
 
-    # --- Build segments between consecutive critical points (Algo 1 macro + Algo 2 edge trim) ---
+    # --- Stage 2: Grade-preserving hierarchical merge of micro-dips/bumps ---
     pause_kmh = float(params["pause_kmh"])
     min_gain_m = float(params["min_gain_m"])
     min_dist_m = float(params["min_dist_m"])
+    merge_dip_m = float(params.get("merge_dip_m", prominence))
+    merge_gap_m = float(params.get("merge_gap_m", 600.0))
     trim_grade = float(params.get("trim_grade", 0.0))
     grade_window_m = float(params.get("grade_window_m", 100.0))
+    trim_max_loss_frac = float(params.get("trim_max_loss_frac", 0.02))
     max_grade = float(params["max_grade"])
     vam_low = float(params["vam_low"])
     vam_high = float(params["vam_high"])
     hr_range = max(hr_max - hr_rest, 1.0)
 
+    macro_spans = _merge_hierarchical_spans(
+        grid_m,
+        grid_elev,
+        critical_idx,
+        merge_dip_m=merge_dip_m,
+        merge_gap_m=merge_gap_m,
+        trim_grade=trim_grade,
+        min_gain_m=min_gain_m,
+    )
+
     rows: list[Dict[str, Any]] = []
     segment_id = 0
-    for ci in range(len(critical_idx) - 1):
-        raw_i0 = critical_idx[ci]
-        raw_i1 = critical_idx[ci + 1]
+    for raw_i0, raw_i1, is_climb in macro_spans:
         if raw_i1 <= raw_i0:
             continue
 
         raw_dist_m = float(grid_m[raw_i1] - grid_m[raw_i0])
         raw_elev_delta = float(grid_elev[raw_i1] - grid_elev[raw_i0])
-        is_climb = raw_elev_delta > 0
+        raw_diffs = np.diff(grid_elev[raw_i0 : raw_i1 + 1])
+        raw_cum = (
+            float(raw_diffs[raw_diffs > 0.0].sum())
+            if is_climb
+            else float((-raw_diffs[raw_diffs < 0.0]).sum())
+        )
+        raw_mag = max(abs(raw_elev_delta), raw_cum)
 
         # Initial macro filter before trimming
-        if abs(raw_elev_delta) < min_gain_m or raw_dist_m < min_dist_m:
+        if raw_mag < min_gain_m or raw_dist_m < min_dist_m:
             continue
 
-        # Hybrid trim: strip leading/trailing flat tails using sport grade threshold
+        # Stage 3: Step-budgeted edge trimming (sharp slope/VAM, >= 98% D+ retention)
         i0, i1 = _trim_macro_segment_bounds(
             grid_m,
             grid_elev,
@@ -481,6 +626,7 @@ def segment_climbs_and_descents(
             grade_window_m=grade_window_m,
             min_gain_m=min_gain_m,
             min_dist_m=min_dist_m,
+            max_loss_frac=trim_max_loss_frac,
         )
 
         seg_dist_m = float(grid_m[i1] - grid_m[i0])

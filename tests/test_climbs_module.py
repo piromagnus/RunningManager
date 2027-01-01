@@ -305,6 +305,46 @@ class TestSegmentation:
             f"Expected cumulative D+ >= 335 m, got {climbs.iloc[0]['elevGainM']}"
         )
 
+    def test_step_budgeted_trim_strips_dead_flat_before_gentle_ramp(self) -> None:
+        """Budgeted trim must strip 2 km dead-flat even when followed by a gentle ramp."""
+        df = _build_synthetic_timeseries(
+            [
+                ("flat", 0, 0.0, 10.0),  # 2.0 km dead flat
+                ("climb", 20, 0.025, 8.0),  # 0.8 km gentle 2.5% ramp
+                ("climb", 240, 0.12, 5.0),  # 2.0 km steep 12% climb
+                ("descent", -260, -0.15, 12.0),
+            ]
+        )
+        segs = segment_climbs_and_descents(
+            df, sport="TRAIL_RUN", hr_rest=55, hr_max=195, activity_id="budget-trim"
+        )
+        climbs = segs[segs["segmentType"] == "climb"]
+        assert len(climbs) == 1
+        c = climbs.iloc[0]
+        # Dead-flat 2 km must be stripped (total untrimmed was 4.8 km)
+        assert c["distanceKm"] <= 3.1, f"Dead-flat not stripped: distanceKm={c['distanceKm']}"
+        assert c["avgGrade"] >= 0.08, f"Expected sharp grade >= 8%, got {c['avgGrade']:.3f}"
+        # Budget guarantees >= 97% of the 260 m D+ is retained
+        assert c["elevGainM"] >= 252.0, f"Too much D+ lost in trim: {c['elevGainM']}"
+
+    def test_merge_does_not_bridge_long_flat_valley(self) -> None:
+        """Two distinct climbs separated by a 2 km flat valley must stay 2 sharp climbs."""
+        df = _build_synthetic_timeseries(
+            [
+                ("climb", 150, 0.10, 6.0),  # 1.5 km @ 10%
+                ("descent", -20, -0.10, 12.0),  # short dip into valley
+                ("flat", 0, 0.0, 11.0),  # 2.0 km flat valley
+                ("climb", 150, 0.10, 6.0),  # 1.5 km @ 10%
+                ("descent", -280, -0.12, 12.0),
+            ]
+        )
+        segs = segment_climbs_and_descents(
+            df, sport="TRAIL_RUN", hr_rest=55, hr_max=195, activity_id="no-valley-merge"
+        )
+        climbs = segs[segs["segmentType"] == "climb"]
+        assert len(climbs) == 2, f"Expected 2 distinct climbs, got {len(climbs)}"
+        assert (climbs["avgGrade"] >= 0.08).all(), f"Valley diluted climb grades: {climbs['avgGrade'].tolist()}"
+
 
 # ---------------------------------------------------------------------------
 # 2. Skimo summit transition pause attribution
@@ -1278,3 +1318,43 @@ class TestRealDataValidation:
         if vma.get("vma_mh") and np.isfinite(vma["vma_mh"]):
             assert vma["vma_kmh_eq"] < vma["vma_mh"], "km/h-eq must be < m+/h"
             assert 0 < vma["vma_kmh_eq"] < 50, "km/h-eq outside plausible range"
+
+    def test_real_data_dplus_accuracy_above_98_percent_all_sports(self) -> None:
+        """Shift-left contract: climb D+ capture must be >= 98% and <= 102% on every climb sport."""
+        import pyarrow.parquet as pq
+
+        from core.sports import resolve_series_sports
+
+        acts = pd.read_csv(REPO_ROOT / "data" / "activities.csv")
+        acts["activityId"] = acts["activityId"].astype(str)
+        acts["_sport"] = resolve_series_sports(acts)
+        acts = acts[acts["_sport"].isin(CLIMB_SPORTS)].copy()
+        ts_all = pq.read_table(
+            REPO_ROOT / "data" / "parquet" / "timeseries.parquet",
+            filters=[("activityId", "in", acts["activityId"].tolist())],
+        ).to_pandas()
+        ts_all["activityId"] = ts_all["activityId"].astype(str)
+
+        for sport in CLIMB_SPORTS:
+            sub = acts[acts["_sport"] == sport]
+            reported_sum = 0.0
+            climb_dplus_sum = 0.0
+            for _, row in sub.iterrows():
+                rep = pd.to_numeric(row.get("ascentM"), errors="coerce")
+                if not np.isfinite(rep) or rep < 50.0:
+                    continue
+                ts = ts_all[ts_all["activityId"] == row["activityId"]]
+                if ts.empty or "elevationM" not in ts.columns:
+                    continue
+                segs = segment_climbs_and_descents(
+                    ts, sport=sport, hr_rest=55.0, hr_max=205.0, activity_id=row["activityId"]
+                )
+                reported_sum += float(rep)
+                if not segs.empty:
+                    climbs = segs[segs["segmentType"] == "climb"]
+                    climb_dplus_sum += float(climbs["elevGainM"].sum())
+            assert reported_sum > 0, f"No real activities for {sport}"
+            capture_pct = climb_dplus_sum / reported_sum * 100.0
+            assert 98.0 <= capture_pct <= 102.0, (
+                f"{sport}: D+ capture {capture_pct:.2f}% outside [98.0%, 102.0%]"
+            )
