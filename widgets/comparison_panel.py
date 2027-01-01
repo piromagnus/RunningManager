@@ -14,7 +14,7 @@ from typing import Optional
 import streamlit as st
 
 from services.activity_detail_service import PlanComparison
-from utils.formatting import format_duration, fmt_decimal, fmt_m
+from utils.formatting import fmt_decimal, fmt_m, format_duration
 
 
 @dataclass

@@ -209,7 +209,7 @@ def render_interval_editor(
     for idx, block in enumerate(pre_blocks):
         block_key = f"{prefix}-pre-{idx}"
 
-        def _delete_block() -> None:
+        def _delete_block(idx: int = idx) -> None:
             new_state = clone_steps(state)
             new_state["preBlocks"].pop(idx)
             _ensure_minimum_blocks(
@@ -334,7 +334,7 @@ def render_interval_editor(
     for idx, block in enumerate(post_blocks):
         block_key = f"{prefix}-post-{idx}"
 
-        def _delete_post() -> None:
+        def _delete_post(idx: int = idx) -> None:
             new_state = clone_steps(state)
             new_state["postBlocks"].pop(idx)
             _ensure_minimum_blocks(new_state["postBlocks"], defaults=[new_recovery_action(sec=300)])

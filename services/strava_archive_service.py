@@ -378,7 +378,7 @@ class StravaArchiveService:
     def _parse_activity_date(value: Optional[str]) -> Optional[str]:
         if not value:
             return None
-        parsed = pd.to_datetime(value, utc=True, errors="coerce")
+        parsed = pd.to_datetime(value, utc=True, errors="coerce", format="mixed")
         if pd.isna(parsed):
             return None
         return parsed.to_pydatetime().isoformat().replace("+00:00", "Z")
@@ -421,7 +421,7 @@ class StravaArchiveService:
         try:
             start = pd.to_datetime(
                 detail.get("start_date_local") or detail.get("start_date"),
-                errors="coerce",
+                errors="coerce", format="mixed",
             )
             if pd.notna(start):
                 return start.date()

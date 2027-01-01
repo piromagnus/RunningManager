@@ -13,6 +13,7 @@ import streamlit as st
 
 from core.events import ActivitiesImported
 from core.ingestion.metadata import ActivityMetadataService
+from modules.integrations_garmin.personal_api_ui import render_garmin_personal_api_panel
 from services.garmin_archive_service import GarminArchiveService
 from services.garmin_import_api import GarminImportService
 
@@ -111,168 +112,165 @@ def _render_garmin_login_ui(api: Any, api_svc: GarminImportService) -> None:
             st.error(f"Connexion Garmin impossible : {exc}")
 
 
-def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
-    """Slot `settings.integrations`: Garmin archive ZIP import and direct API sync."""
-    athlete_id = ctx.get("athlete_id")
-    if not athlete_id:
-        st.warning("Ajoutez un athlète avant d'importer ou synchroniser Garmin.")
-        return
-
-    st.markdown("#### Synchronisation API Garmin Connect")
+def _render_classic_garmin_panel(api: Any, athlete_id: str) -> None:
+    st.markdown("#### Synchronisation API Garmin Connect (Classique · `garminconnect`)")
     api_svc = GarminImportService(storage=api.store, config=api.config)
 
     if not api_svc.has_encryption_key:
         st.warning(
             "Définissez `ENCRYPTION_KEY` dans `.env` pour chiffrer le jeton de session Garmin en sécurité."
         )
-    else:
-        conn = api_svc.connection_info()
-        if not conn.connected:
-            _render_garmin_login_ui(api, api_svc)
-        else:
-            who = conn.display_name or conn.account_hint or "Compte Garmin"
-            st.success(f"Connecté à Garmin Connect ({who} · `{conn.domain}`)")
-            c_days, c_sync, c_disc = st.columns([1.2, 2, 1.2])
-            days = c_days.number_input("Jours", 1, 365, 14, key="mod_garmin_days")
-            if c_sync.button(
-                f"Synchroniser {int(days)} jours Garmin",
-                type="primary",
-                key="mod_garmin_sync",
-                width="stretch",
-            ):
-                try:
-                    with api.telemetry.measure(
-                        "garmin.sync",
-                        "sync",
+        return
+
+    conn = api_svc.connection_info()
+    if not conn.connected:
+        _render_garmin_login_ui(api, api_svc)
+        return
+
+    who = conn.display_name or conn.account_hint or "Compte Garmin"
+    st.success(f"Connecté à Garmin Connect ({who} · `{conn.domain}`)")
+    c_days, c_sync, c_disc = st.columns([1.2, 2, 1.2])
+    days = c_days.number_input("Jours", 1, 365, 14, key="mod_garmin_days")
+    if c_sync.button(
+        f"Synchroniser {int(days)} jours Garmin",
+        type="primary",
+        key="mod_garmin_sync",
+        width="stretch",
+    ):
+        try:
+            with api.telemetry.measure(
+                "garmin.sync",
+                "sync",
+                module_id="integrations_garmin",
+                athlete_id=athlete_id,
+                metadata={"days": int(days)},
+            ) as meta:
+                with st.status("Synchronisation Garmin Connect...", expanded=True) as status:
+                    bar = st.progress(0.0)
+                    txt = st.empty()
+
+                    def _sync_cb(done: int, tot: int, stage: str, detail: str) -> None:
+                        frac = {
+                            "auth": 0.05,
+                            "list": 0.12,
+                            "fetch": 0.15 + 0.65 * (done / max(tot, 1)),
+                            "persist": 0.85,
+                            "metrics": 0.92,
+                            "done": 1.0,
+                        }.get(stage, 0.5)
+                        bar.progress(min(max(frac, 0.0), 1.0))
+                        suffix = f" ({done}/{tot})" if stage == "fetch" and tot > 0 else ""
+                        txt.text(f"{detail}{suffix}")
+
+                    imported = api_svc.sync_last_n_days(
+                        athlete_id, int(days), progress_callback=_sync_cb
+                    )
+                    stats = api_svc.last_sync_stats or {}
+                    timings = stats.get("timings_ms") or {}
+                    total_s = round(float(timings.get("total_ms", 0.0)) / 1000.0, 2)
+                    status.update(
+                        label=f"Synchronisation Garmin terminée en {total_s} s",
+                        state="complete",
+                    )
+                dups = int(stats.get("duplicates_skipped", 0))
+                props = int(stats.get("remote_proposals_count", 0))
+                meta["imported"] = len(imported)
+                meta["duplicates_skipped"] = dups
+                meta["proposals"] = props
+                meta["timings_ms"] = timings
+            if timings:
+                st.caption(
+                    f"⏱️ Temps : total {total_s} s · "
+                    f"liste {round(timings.get('list_ms', 0) / 1000, 2)} s · "
+                    f"téléchargement {round(timings.get('fetch_ms', 0) / 1000, 2)} s · "
+                    f"DB {round(timings.get('persist_ms', 0) / 1000, 2)} s · "
+                    f"métriques {round(timings.get('metrics_ms', 0) / 1000, 2)} s"
+                )
+            if imported:
+                api.events.publish(
+                    ActivitiesImported(
+                        athlete_id=athlete_id,
+                        activity_ids=tuple(imported),
+                        source="garmin_api",
+                    )
+                )
+                parts = []
+                if dups:
+                    parts.append(f"{dups} doublon(s) Strava évité(s)")
+                if props:
+                    parts.append(f"{props} modification(s) titre/description détectée(s)")
+                extra = f" ({', '.join(parts)})" if parts else ""
+                st.success(f"{len(imported)} activité(s) Garmin synchronisée(s){extra}.")
+                st.cache_data.clear()
+            elif props:
+                st.warning(
+                    f"Aucune nouvelle activité, mais {props} modification(s) de titre/description "
+                    "détectée(s) sur Garmin ci-dessous."
+                )
+            elif dups:
+                st.info(f"Aucune nouvelle activité ({dups} doublon(s) déjà présent(s) via Strava).")
+            else:
+                st.info("Aucune nouvelle activité Garmin.")
+        except Exception as exc:
+            st.error(f"La synchronisation Garmin a échoué : {exc}")
+    if c_disc.button("Déconnecter", key="mod_garmin_disconnect", width="stretch"):
+        api_svc.disconnect()
+        api.telemetry.track(
+            "garmin.disconnect", "disconnect", module_id="integrations_garmin", athlete_id=athlete_id
+        )
+        st.session_state.pop(_MFA_STATE_KEY, None)
+        st.toast("Session Garmin déconnectée.")
+        st.rerun()
+
+    meta_svc = ActivityMetadataService(api.store)
+    pending_list = meta_svc.list_pending_proposals(athlete_id)
+    if pending_list:
+        st.markdown(f"##### 🔔 Modifications Garmin proposées ({len(pending_list)})")
+        for prop in pending_list:
+            with st.container(border=True):
+                if prop.proposed_name is not None:
+                    st.markdown(
+                        f"**Activité `{prop.activity_id}`** — Titre : "
+                        f"« {prop.current_name or '—'} » → **{prop.proposed_name}**"
+                    )
+                if prop.proposed_description is not None:
+                    st.markdown(
+                        f"**Description** : « {prop.current_description or '—'} » → "
+                        f"{prop.proposed_description}"
+                    )
+                b_ok, b_no = st.columns(2)
+                if b_ok.button(
+                    "✅ Appliquer",
+                    key=f"garmin_prop_ok_{prop.activity_id}",
+                    type="primary",
+                    width="stretch",
+                ):
+                    meta_svc.accept_proposal(prop.activity_id)
+                    api.telemetry.track(
+                        "garmin.accept_proposal",
+                        "click",
                         module_id="integrations_garmin",
                         athlete_id=athlete_id,
-                        metadata={"days": int(days)},
-                    ) as meta:
-                        with st.status("Synchronisation Garmin Connect...", expanded=True) as status:
-                            bar = st.progress(0.0)
-                            txt = st.empty()
+                        metadata={"activity_id": prop.activity_id},
+                    )
+                    st.rerun()
+                if b_no.button(
+                    "❌ Garder ma version",
+                    key=f"garmin_prop_no_{prop.activity_id}",
+                    width="stretch",
+                ):
+                    meta_svc.dismiss_proposal(prop.activity_id)
+                    api.telemetry.track(
+                        "garmin.dismiss_proposal",
+                        "click",
+                        module_id="integrations_garmin",
+                        athlete_id=athlete_id,
+                        metadata={"activity_id": prop.activity_id},
+                    )
+                    st.rerun()
 
-                            def _sync_cb(done: int, tot: int, stage: str, detail: str) -> None:
-                                frac = {
-                                    "auth": 0.05,
-                                    "list": 0.12,
-                                    "fetch": 0.15 + 0.65 * (done / max(tot, 1)),
-                                    "persist": 0.85,
-                                    "metrics": 0.92,
-                                    "done": 1.0,
-                                }.get(stage, 0.5)
-                                bar.progress(min(max(frac, 0.0), 1.0))
-                                suffix = f" ({done}/{tot})" if stage == "fetch" and tot > 0 else ""
-                                txt.text(f"{detail}{suffix}")
 
-                            imported = api_svc.sync_last_n_days(
-                                athlete_id, int(days), progress_callback=_sync_cb
-                            )
-                            stats = api_svc.last_sync_stats or {}
-                            timings = stats.get("timings_ms") or {}
-                            total_s = round(float(timings.get("total_ms", 0.0)) / 1000.0, 2)
-                            status.update(
-                                label=f"Synchronisation Garmin terminée en {total_s} s",
-                                state="complete",
-                            )
-                        dups = int(stats.get("duplicates_skipped", 0))
-                        props = int(stats.get("remote_proposals_count", 0))
-                        meta["imported"] = len(imported)
-                        meta["duplicates_skipped"] = dups
-                        meta["proposals"] = props
-                        meta["timings_ms"] = timings
-                    if timings:
-                        st.caption(
-                            f"⏱️ Temps : total {total_s} s · "
-                            f"liste {round(timings.get('list_ms', 0) / 1000, 2)} s · "
-                            f"téléchargement {round(timings.get('fetch_ms', 0) / 1000, 2)} s · "
-                            f"DB {round(timings.get('persist_ms', 0) / 1000, 2)} s · "
-                            f"métriques {round(timings.get('metrics_ms', 0) / 1000, 2)} s"
-                        )
-                    if imported:
-                        api.events.publish(
-                            ActivitiesImported(
-                                athlete_id=athlete_id,
-                                activity_ids=tuple(imported),
-                                source="garmin_api",
-                            )
-                        )
-                        parts = []
-                        if dups:
-                            parts.append(f"{dups} doublon(s) Strava évité(s)")
-                        if props:
-                            parts.append(f"{props} modification(s) titre/description détectée(s)")
-                        extra = f" ({', '.join(parts)})" if parts else ""
-                        st.success(f"{len(imported)} activité(s) Garmin synchronisée(s){extra}.")
-                        st.cache_data.clear()
-                    elif props:
-                        st.warning(
-                            f"Aucune nouvelle activité, mais {props} modification(s) de titre/description "
-                            "détectée(s) sur Garmin ci-dessous."
-                        )
-                    elif dups:
-                        st.info(f"Aucune nouvelle activité ({dups} doublon(s) déjà présent(s) via Strava).")
-                    else:
-                        st.info("Aucune nouvelle activité Garmin.")
-                except Exception as exc:
-                    st.error(f"La synchronisation Garmin a échoué : {exc}")
-            if c_disc.button("Déconnecter", key="mod_garmin_disconnect", width="stretch"):
-                api_svc.disconnect()
-                api.telemetry.track(
-                    "garmin.disconnect", "disconnect", module_id="integrations_garmin", athlete_id=athlete_id
-                )
-                st.session_state.pop(_MFA_STATE_KEY, None)
-                st.toast("Session Garmin déconnectée.")
-                st.rerun()
-
-            meta_svc = ActivityMetadataService(api.store)
-            pending_list = meta_svc.list_pending_proposals(athlete_id)
-            if pending_list:
-                st.markdown(f"##### 🔔 Modifications Garmin proposées ({len(pending_list)})")
-                for prop in pending_list:
-                    with st.container(border=True):
-                        if prop.proposed_name is not None:
-                            st.markdown(
-                                f"**Activité `{prop.activity_id}`** — Titre : "
-                                f"« {prop.current_name or '—'} » → **{prop.proposed_name}**"
-                            )
-                        if prop.proposed_description is not None:
-                            st.markdown(
-                                f"**Description** : « {prop.current_description or '—'} » → "
-                                f"{prop.proposed_description}"
-                            )
-                        b_ok, b_no = st.columns(2)
-                        if b_ok.button(
-                            "✅ Appliquer",
-                            key=f"garmin_prop_ok_{prop.activity_id}",
-                            type="primary",
-                            width="stretch",
-                        ):
-                            meta_svc.accept_proposal(prop.activity_id)
-                            api.telemetry.track(
-                                "garmin.accept_proposal",
-                                "click",
-                                module_id="integrations_garmin",
-                                athlete_id=athlete_id,
-                                metadata={"activity_id": prop.activity_id},
-                            )
-                            st.rerun()
-                        if b_no.button(
-                            "❌ Garder ma version",
-                            key=f"garmin_prop_no_{prop.activity_id}",
-                            width="stretch",
-                        ):
-                            meta_svc.dismiss_proposal(prop.activity_id)
-                            api.telemetry.track(
-                                "garmin.dismiss_proposal",
-                                "click",
-                                module_id="integrations_garmin",
-                                athlete_id=athlete_id,
-                                metadata={"activity_id": prop.activity_id},
-                            )
-                            st.rerun()
-
-    st.divider()
+def _render_archive_panel(api: Any, athlete_id: str) -> None:
     st.markdown("#### Archive Garmin (ZIP)")
     st.caption("Importe un export GDPR Garmin Connect ou un ZIP de traces FIT/GPX/TCX sans doublons.")
     archive_file = st.file_uploader("ZIP d'archive Garmin", type=["zip"], key="mod_garmin_zip")
@@ -313,3 +311,25 @@ def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
             st.cache_data.clear()
         except Exception as exc:
             st.error(f"Import archive Garmin impossible : {exc}")
+
+
+def render_garmin_settings_slot(api: Any, ctx: Dict[str, Any]) -> None:
+    """Slot `settings.integrations`: Garmin Personal API (test), classic API, and ZIP archive."""
+    athlete_id = ctx.get("athlete_id")
+    if not athlete_id:
+        st.warning("Ajoutez un athlète avant d'importer ou synchroniser Garmin.")
+        return
+
+    tab_personal, tab_classic, tab_archive = st.tabs(
+        [
+            "🧪 Personal API (Test — Officielle)",
+            "🔐 Garmin Connect (Classique)",
+            "📦 Archive Garmin (ZIP)",
+        ]
+    )
+    with tab_personal:
+        render_garmin_personal_api_panel(api, athlete_id)
+    with tab_classic:
+        _render_classic_garmin_panel(api, athlete_id)
+    with tab_archive:
+        _render_archive_panel(api, athlete_id)

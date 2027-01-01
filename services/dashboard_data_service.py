@@ -37,7 +37,7 @@ def load_daily_metrics(storage: CsvStorage, athlete_id: str) -> pd.DataFrame:
     if df.empty:
         return df
     df = df.copy()
-    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    df["date"] = pd.to_datetime(df["date"], errors="coerce", format="mixed")
     df = df.dropna(subset=["date"])
     numeric_columns = [
         "distanceKm",
@@ -99,7 +99,7 @@ def load_hr_speed_data(
         return pd.DataFrame(), None, None, None, None
 
     acts_df = acts_df[acts_df.get("athleteId") == athlete_id].copy()
-    acts_df["date"] = pd.to_datetime(acts_df.get("startDate"), errors="coerce").dt.normalize()
+    acts_df["date"] = pd.to_datetime(acts_df.get("startDate"), errors="coerce", format="mixed").dt.normalize()
     mask = (acts_df["date"] >= pd.Timestamp(start_date)) & (
         acts_df["date"] <= pd.Timestamp(end_date)
     )
@@ -308,7 +308,7 @@ def load_aggregated_speed_profile(
         return pd.DataFrame()
 
     acts_df = acts_df[acts_df.get("athleteId") == athlete_id].copy()
-    acts_df["date"] = pd.to_datetime(acts_df.get("startDate"), errors="coerce").dt.normalize()
+    acts_df["date"] = pd.to_datetime(acts_df.get("startDate"), errors="coerce", format="mixed").dt.normalize()
     mask = (acts_df["date"] >= pd.Timestamp(start_date)) & (
         acts_df["date"] <= pd.Timestamp(end_date)
     )
@@ -368,7 +368,7 @@ def load_aggregated_speed_profile(
             activity_time = row.get("startDate")
         activity_date_str = ""
         if pd.notna(activity_time):
-            activity_date = pd.to_datetime(activity_time, errors="coerce")
+            activity_date = pd.to_datetime(activity_time, errors="coerce", format="mixed")
             if pd.notna(activity_date):
                 activity_date_str = activity_date.strftime("%Y-%m-%d")
 
@@ -473,7 +473,7 @@ def load_speed_profile_cloud(
         return pd.DataFrame()
 
     acts_df = acts_df[acts_df.get("athleteId") == athlete_id].copy()
-    acts_df["date"] = pd.to_datetime(acts_df.get("startDate"), errors="coerce").dt.normalize()
+    acts_df["date"] = pd.to_datetime(acts_df.get("startDate"), errors="coerce", format="mixed").dt.normalize()
     mask = (acts_df["date"] >= pd.Timestamp(start_date)) & (
         acts_df["date"] <= pd.Timestamp(end_date)
     )
@@ -535,7 +535,7 @@ def load_speed_profile_cloud(
             activity_time = row.get("startDate")
         activity_date_str = ""
         if pd.notna(activity_time):
-            activity_date = pd.to_datetime(activity_time, errors="coerce")
+            activity_date = pd.to_datetime(activity_time, errors="coerce", format="mixed")
             if pd.notna(activity_date):
                 activity_date_str = activity_date.strftime("%Y-%m-%d")
 

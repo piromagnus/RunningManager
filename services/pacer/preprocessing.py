@@ -7,8 +7,8 @@ from __future__ import annotations
 import pandas as pd
 from streamlit.logger import get_logger
 
-from utils.series_filters import filter_series_outliers
 from utils import timeseries_preprocessing as ts_pre
+from utils.series_filters import filter_series_outliers
 
 logger = get_logger(__name__)
 

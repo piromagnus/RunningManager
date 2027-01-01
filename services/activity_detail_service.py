@@ -134,7 +134,7 @@ class ActivityDetailService:
         self.planned_sessions = PlannedSessionsRepo(storage)
         self.planned_metrics = PlannedMetricsRepo(storage)
         self.metadata_state = ActivityMetadataStateRepo(storage)
-        self.timeseries = timeseries_service or TimeseriesService(config)
+        self.timeseries = timeseries_service or TimeseriesService(config, storage=storage)
 
     def get_detail(self, athlete_id: Optional[str], activity_id: str) -> ActivityDetail:
         activity = self.activities.get(activity_id)
@@ -234,7 +234,7 @@ class ActivityDetailService:
         return hits.iloc[0].to_dict()
 
     def _load_raw_detail(self, path_value: Optional[str]) -> Optional[Dict[str, object]]:
-        if not path_value:
+        if not isinstance(path_value, str) or not path_value.strip():
             return None
         path = Path(path_value)
         if not path.is_absolute():

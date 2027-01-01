@@ -6,8 +6,8 @@ Templates service to save/apply week templates as JSON payloads.
 
 from __future__ import annotations
 
-import json
 import datetime as dt
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional

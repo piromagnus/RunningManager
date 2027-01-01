@@ -112,9 +112,9 @@ class EventBus:
             dur = (time.perf_counter() - t0) * 1000.0
             meta: Dict[str, Any] = {"invoked": invoked, "failed": failed}
             if hasattr(event, "source"):
-                meta["source"] = getattr(event, "source")
+                meta["source"] = event.source
             if hasattr(event, "activity_ids"):
-                meta["activities_count"] = len(getattr(event, "activity_ids") or ())
+                meta["activities_count"] = len(event.activity_ids or ())
             self._telemetry.track(
                 f"event.{ev_name}",
                 "publish",

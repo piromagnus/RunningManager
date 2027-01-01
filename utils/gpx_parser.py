@@ -105,7 +105,7 @@ def parse_gpx_to_timeseries(gpx_bytes: bytes) -> pd.DataFrame:
     if "timestamp" in df.columns and df["timestamp"].notna().any():
         # Convert to datetime for validation
         try:
-            df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)
+            df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", format="mixed", utc=True)
             # Drop rows with invalid timestamps but keep the rest
             df = df[df["timestamp"].notna()].reset_index(drop=True)
             # Ensure monotonic if timestamps present

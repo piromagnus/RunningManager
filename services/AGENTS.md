@@ -11,10 +11,15 @@ Domain services for planning, analytics, metrics, and external integrations.
 | `analytics_service.py` | Weekly/daily data loading, planned vs actual, category breakdown |
 | `performance_analytics.py` | Reusable physiological/trail analytics helpers (PMC/REDI, HRR-duration envelope, GAP/Minetti, terrain segmentation, constant-HRR simulation) |
 | `interval_utils.py` | Interval step normalization and serialization |
+| `activity_datasets.py` | `ActivityDatasets`: the only way to read/write one activity's timeseries, metrics_ts, laps or speed profile |
+| `duplicate_merge_service.py` | Merges workouts stored from both Garmin and Strava (`python -m services.duplicate_merge_service [--apply]`) |
+| `garmin_original_files.py` | Original FIT files: download, laps, full-resolution series (`python -m services.garmin_original_files --download` / `--apply`) |
+| `data_integrity_service.py` | Finds and repairs missing, shuffled or unflagged series (also in Settings, and `python -m services.data_integrity_service [--repair]`) |
 | `timeseries_service.py` | Activity timeseries loading + cached metrics |
 | `strava_service.py` | Strava OAuth, merge-safe sync, caching |
 | `strava_archive_service.py` | Strava GDPR ZIP archive import (merge-safe) |
-| `garmin_import_api.py` | Garmin Connect API sync (Fernet-encrypted tokens) |
+| `garmin_import_api.py` | Garmin Connect API sync (`garminconnect`, Fernet-encrypted tokens) |
+| `garmin_personal_api.py` | Official Garmin Connect Personal API (26 GET endpoints: activities/FIT + full health/biometrics, Fernet-encrypted API key + 24h JWT) |
 | `garmin_archive_service.py` | Garmin GDPR / FIT-GPX-TCX ZIP archive import (merge-safe) |
 | `garmin_import_service.py` | Garmin import (stub) |
 | `garmin_export_service.py` | TCX export for intervals |
@@ -136,6 +141,9 @@ Current format:
 
 ## Invariants
 
+- **Per-activity data**: go through `ActivityDatasets` and pass `storage=`. CSV files no longer exist for new activities
+- **Strava cache rebuild**: never recreates an activity already merged into a Garmin one, and keeps user names, descriptions and race links
+- **Garmin sync**: restores known activities whose series is missing, and fetches laps (`backfill_laps`)
 - **TRIMP categories**: Only `RUN`, `TRAIL_RUN`, `HIKE`, `BACKCOUNTRY_SKI` for training load
 - **Bike DistEq**: Special factors from settings (distance, ascent, descent)
 - **Tokens**: Always encrypted with Fernet

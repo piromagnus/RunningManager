@@ -56,7 +56,7 @@ def _prepare_series_df(matched_df: pd.DataFrame, metric_col: str) -> pd.DataFram
     date_col = next((c for c in ("startTime", "startDate", "date") if c in df.columns), None)
     if date_col is None:
         return pd.DataFrame()
-    df["_date"] = pd.to_datetime(df[date_col], errors="coerce", utc=True)
+    df["_date"] = pd.to_datetime(df[date_col], errors="coerce", format="mixed", utc=True)
     df["_metric"] = pd.to_numeric(df[metric_col], errors="coerce")
     df = df[df["_date"].notna() & df["_metric"].notna()].sort_values("_date")
     return df.reset_index(drop=True)
@@ -155,7 +155,7 @@ def build_speed_vs_hr_shift_option(
     df = matched_df.copy()
     date_col = next((c for c in ("startTime", "startDate", "date") if c in df.columns), None)
     if date_col is not None:
-        df["_date"] = pd.to_datetime(df[date_col], errors="coerce", utc=True)
+        df["_date"] = pd.to_datetime(df[date_col], errors="coerce", format="mixed", utc=True)
         df = df.sort_values("_date")
     df["_hr"] = pd.to_numeric(df["avgHr"], errors="coerce")
     df["_spd"] = pd.to_numeric(df["gapSpeedKmh"], errors="coerce")

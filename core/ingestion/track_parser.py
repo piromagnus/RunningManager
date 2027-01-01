@@ -128,7 +128,7 @@ def _parse_fit(raw_bytes: bytes) -> pd.DataFrame:
                 pace_kmh = None
 
         dist_m = fields.get("distance")
-        ts_parsed = pd.to_datetime(ts, utc=True, errors="coerce") if ts is not None else pd.NaT
+        ts_parsed = pd.to_datetime(ts, utc=True, errors="coerce", format="mixed") if ts is not None else pd.NaT
         if pace_kmh is None and dist_m is not None and prev_dist_m is not None:
             if pd.notna(ts_parsed) and prev_ts is not None and pd.notna(prev_ts):
                 dt_sec = (ts_parsed - prev_ts).total_seconds()
@@ -156,6 +156,32 @@ def _parse_fit(raw_bytes: bytes) -> pd.DataFrame:
             prev_ts = ts_parsed
 
     return pd.DataFrame(rows)
+
+
+def parse_fit_laps(raw_bytes: bytes) -> list[dict[str, Any]]:
+    """Return the laps of a FIT file, with the field names of Strava laps (read by LapMetricsService)."""
+    from fitparse import FitFile
+
+    laps: list[dict[str, Any]] = []
+    for message in FitFile(io.BytesIO(raw_bytes)).get_messages("lap"):
+        fields = {f.name: f.value for f in message if f.value is not None}
+        timer = _to_float(fields.get("total_timer_time"))
+        start = pd.to_datetime(fields.get("start_time"), utc=True, errors="coerce", format="mixed")
+        speed = fields.get("enhanced_avg_speed", fields.get("avg_speed"))
+        laps.append(
+            {
+                "lap_index": len(laps) + 1,
+                "start_date": start.isoformat() if pd.notna(start) else "",
+                "distance": _to_float(fields.get("total_distance")),
+                "elapsed_time": _to_float(fields.get("total_elapsed_time")) or timer,
+                "moving_time": _to_float(fields.get("total_moving_time")) or timer,
+                "total_elevation_gain": _to_float(fields.get("total_ascent")),
+                "average_heartrate": _to_float(fields.get("avg_heart_rate")),
+                "max_heartrate": _to_float(fields.get("max_heart_rate")),
+                "average_speed": _to_float(speed),
+            }
+        )
+    return laps
 
 
 def _parse_gpx_activity(raw_bytes: bytes) -> pd.DataFrame:
@@ -274,7 +300,7 @@ def _derive_pace_from_distance(df: pd.DataFrame) -> pd.DataFrame:
     if "_distanceM" not in df.columns:
         return df
     out = df.copy()
-    ts = pd.to_datetime(out["timestamp"], utc=True, errors="coerce")
+    ts = pd.to_datetime(out["timestamp"], utc=True, errors="coerce", format="mixed")
     dist = pd.to_numeric(out["_distanceM"], errors="coerce")
     pace: list[Optional[float]] = [None]
     for i in range(1, len(out)):
@@ -294,7 +320,7 @@ def _derive_pace_from_latlon(df: pd.DataFrame) -> pd.DataFrame:
         return df
     out = df.copy()
     if "timestamp" in out.columns:
-        ts = pd.to_datetime(out["timestamp"], utc=True, errors="coerce")
+        ts = pd.to_datetime(out["timestamp"], utc=True, errors="coerce", format="mixed")
     else:
         return out
     lat = pd.to_numeric(out["lat"], errors="coerce")
@@ -343,7 +369,7 @@ def _normalize_timeseries(df: pd.DataFrame) -> pd.DataFrame:
             out[col] = None
     out = out[TIMESERIES_COLUMNS]
     if out["timestamp"].notna().any():
-        ts = pd.to_datetime(out["timestamp"], utc=True, errors="coerce")
+        ts = pd.to_datetime(out["timestamp"], utc=True, errors="coerce", format="mixed")
         out = out.assign(timestamp=ts)
         out = out[out["timestamp"].notna()].sort_values("timestamp").reset_index(drop=True)
         out["timestamp"] = out["timestamp"].map(lambda v: v.isoformat() if pd.notna(v) else None)

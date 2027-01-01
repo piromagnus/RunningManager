@@ -6,6 +6,7 @@ Slot renderers and EventBus hook for the pluggable HR Zones (GMM) module.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict
 
 import pandas as pd
@@ -21,6 +22,8 @@ from modules.hr_zones.charts import (
 )
 from services.hr_zones_service import HrZonesService
 from services.timeseries_service import TimeseriesService
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _make_hr_service(api: Any) -> HrZonesService:
@@ -65,7 +68,7 @@ def filter_dashboard_hr_zones_df(
         allowed = set(normalize_sport_list(selected_sports))
         sub = sub[resolve_series_sports(sub).isin(allowed)]
     if not sub.empty and (start_date is not None or end_date is not None) and "startDate" in sub.columns:
-        dts = pd.to_datetime(sub["startDate"], errors="coerce").dt.normalize()
+        dts = pd.to_datetime(sub["startDate"], errors="coerce", format="mixed").dt.normalize()
         if start_date is not None:
             sub = sub[dts >= pd.Timestamp(start_date)]
             dts = dts.loc[sub.index]
@@ -131,4 +134,4 @@ def on_metrics_recomputed(api: Any, event: DomainEvent) -> None:
             for aid in event.activity_ids:
                 svc.get_or_compute_zones(aid)
     except Exception:
-        pass
+        LOGGER.exception("Could not refresh HR zones after a metrics recompute")

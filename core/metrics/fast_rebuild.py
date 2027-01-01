@@ -189,7 +189,7 @@ def _prepare_hr_zone_arrays(
     """Extract compact float64 arrays for fast in-memory HR zone summary & histogram."""
     if ts_df.empty or "hr" not in ts_df.columns or "timestamp" not in ts_df.columns:
         return None
-    ts_parsed = pd.to_datetime(ts_df["timestamp"], errors="coerce")
+    ts_parsed = pd.to_datetime(ts_df["timestamp"], errors="coerce", format="mixed")
     valid_t = ts_parsed.notna()
     if not valid_t.any():
         return None
@@ -307,6 +307,45 @@ def _load_chunk_timeseries(
                     except Exception:
                         pass
     return out
+
+
+def _load_context_hr_arrays(
+    store: DuckDBStore,
+    metrics_df: pd.DataFrame,
+    target_ids: Sequence[str],
+    window_days: int,
+    *,
+    batch_size: int = 40,
+) -> Dict[str, Dict[str, np.ndarray]]:
+    """HR arrays of the other activities that fall in the sliding window of a partial rebuild.
+
+    Without them, zone borders of the recomputed activities would be fitted on those activities alone
+    instead of on the whole window.
+    """
+    ids = metrics_df["activityId"].astype(str)
+    dates = pd.to_datetime(metrics_df["startDate"], errors="coerce", format="mixed")
+    targets = ids.isin(set(target_ids))
+    if not dates[targets].notna().any():
+        return {}
+    athletes = set(metrics_df.loc[targets, "athleteId"].astype(str))
+    in_range = dates.between(
+        dates[targets].min() - pd.Timedelta(days=window_days), dates[targets].max()
+    ) & metrics_df["athleteId"].astype(str).isin(athletes)
+    context_ids = ids[in_range & ~targets].unique().tolist()
+
+    arrays: Dict[str, Dict[str, np.ndarray]] = {}
+    for start in range(0, len(context_ids), batch_size):
+        batch = context_ids[start : start + batch_size]
+        series = store.read_activity_dataset_batch("timeseries", batch, columns=["timestamp", "hr", "paceKmh"])
+        if series.empty:
+            continue
+        metrics_ts = store.read_activity_dataset_batch("metrics_ts", batch, columns=["hr_smooth", "speedeq_smooth"])
+        metrics_by_id = dict(list(metrics_ts.groupby("activityId"))) if not metrics_ts.empty else {}
+        for aid, ts_df in series.groupby("activityId"):
+            prepared = _prepare_hr_zone_arrays(ts_df.reset_index(drop=True), metrics_by_id.get(aid))
+            if prepared is not None:
+                arrays[str(aid)] = prepared
+    return arrays
 
 
 def _worker_process_shard(
@@ -482,48 +521,7 @@ def _merge_parquet_shards(
     replace_all: bool,
 ) -> Optional[Path]:
     """Merge worker-written Parquet shards while preserving exact per-activity row order."""
-    if not shard_paths:
-        return None
-    delta_tbl = store._delta_table_name(dataset)
-    pq_file = store.parquet_path(dataset)
-    tmp_pq = store.parquet_dir / f".{dataset}.merge.tmp.parquet"
-
-    with store._cursor() as cur:
-        if not replace_all and pq_file.exists():
-            cur.execute(
-                """
-                COPY (
-                    SELECT * EXCLUDE (_row_seq) FROM (
-                        SELECT *, 0 AS _row_seq FROM read_parquet(?)
-                        WHERE activityId NOT IN (
-                            SELECT DISTINCT activityId FROM read_parquet(?, union_by_name=true)
-                        )
-                        UNION ALL BY NAME
-                        SELECT * FROM read_parquet(?, union_by_name=true)
-                    )
-                    ORDER BY activityId, _row_seq
-                ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 16384)
-                """,
-                [str(pq_file), shard_paths, shard_paths, str(tmp_pq)],
-            )
-        else:
-            cur.execute(
-                """
-                COPY (
-                    SELECT * EXCLUDE (_row_seq) FROM (
-                        SELECT * FROM read_parquet(?, union_by_name=true)
-                        ORDER BY activityId, _row_seq
-                    )
-                ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 16384)
-                """,
-                [shard_paths, str(tmp_pq)],
-            )
-        os.replace(tmp_pq, pq_file)
-        if store.table_exists(delta_tbl):
-            cur.execute(f'DROP TABLE IF EXISTS "{delta_tbl}"')
-        store._invalidate_schema_cache()
-        store.bump_version(dataset)
-    return pq_file
+    return store.merge_parquet_shards(dataset, shard_paths, replace_all=replace_all)
 
 
 def _can_spawn_safely() -> bool:
@@ -781,6 +779,9 @@ def rebuild_cache_parallel(
         )
         metrics_full = hr_svc._ensure_border_columns(store.read_csv("activities_metrics.csv"))
         allowed_types = set(hr_svc.fit_activity_types)
+        if activity_ids is not None:
+            context = _load_context_hr_arrays(store, metrics_full, target_ids, window_days)
+            hr_arrays_by_id = {**context, **hr_arrays_by_id}
         gmm_tasks: List[Tuple[int, str, str, np.ndarray]] = []
 
         for ath in target_athletes:
@@ -788,7 +789,7 @@ def rebuild_cache_parallel(
             sub = metrics_full.loc[ath_mask].copy()
             if sub.empty:
                 continue
-            sub["_sort_date"] = pd.to_datetime(sub.get("startDate"), errors="coerce")
+            sub["_sort_date"] = pd.to_datetime(sub.get("startDate"), errors="coerce", format="mixed")
             sub = sub.sort_values(["_sort_date", "activityId"])
 
             win_deque: deque[tuple[dt.date, str]] = deque()

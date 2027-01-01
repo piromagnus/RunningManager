@@ -38,6 +38,7 @@ class Config:
     garmin_password: Optional[str] = None
     garmin_domain: str = "garmin.com"
     garmin_token_store: Optional[Path] = None
+    garmin_personal_api_key: Optional[str] = None
 
 
 def _ensure_dir(path: Path) -> None:
@@ -62,6 +63,7 @@ def load_config() -> Config:
     garmin_password = os.getenv("GARMIN_PASSWORD")
     garmin_domain = os.getenv("GARMIN_DOMAIN", "garmin.com").strip().lower()
     garmin_token_store_str = os.getenv("GARMIN_TOKEN_STORE")
+    garmin_personal_api_key = os.getenv("GARMIN_PERSONAL_API_KEY")
 
     timeseries_dir = data_dir / "timeseries"
     raw_strava_dir = data_dir / "raw" / "strava"
@@ -105,6 +107,7 @@ def load_config() -> Config:
         garmin_password=garmin_password,
         garmin_domain=garmin_domain,
         garmin_token_store=garmin_token_store,
+        garmin_personal_api_key=garmin_personal_api_key,
     )
 
 

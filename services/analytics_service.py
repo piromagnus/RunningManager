@@ -58,9 +58,9 @@ class AnalyticsService:
         df["isoYear"] = df["isoYear"].astype(int, errors="ignore")
         df["isoWeek"] = df["isoWeek"].astype(int, errors="ignore")
         if "weekStartDate" in df.columns:
-            df["weekStartDate"] = pd.to_datetime(df["weekStartDate"], errors="coerce")
+            df["weekStartDate"] = pd.to_datetime(df["weekStartDate"], errors="coerce", format="mixed")
         if "weekEndDate" in df.columns:
-            df["weekEndDate"] = pd.to_datetime(df["weekEndDate"], errors="coerce")
+            df["weekEndDate"] = pd.to_datetime(df["weekEndDate"], errors="coerce", format="mixed")
         # Prefer the actual first-day-of-week date as label if available
         if "weekStartDate" in df.columns and df["weekStartDate"].notna().any():
             df["weekLabel"] = df["weekStartDate"].dt.strftime("%Y-%m-%d")
@@ -156,7 +156,7 @@ class AnalyticsService:
         df = df[df.get("athleteId") == athlete_id]
         if df.empty:
             return None, None
-        dates = pd.to_datetime(df.get("startDate"), errors="coerce").dropna().dt.normalize()
+        dates = pd.to_datetime(df.get("startDate"), errors="coerce", format="mixed").dropna().dt.normalize()
         if dates.empty:
             return None, None
         return dates.min().date(), dates.max().date()
@@ -168,7 +168,7 @@ class AnalyticsService:
         df = df[df.get("athleteId") == athlete_id]
         if df.empty:
             return None, None
-        dates = pd.to_datetime(df.get("date"), errors="coerce").dropna().dt.normalize()
+        dates = pd.to_datetime(df.get("date"), errors="coerce", format="mixed").dropna().dt.normalize()
         if dates.empty:
             return None, None
         return dates.min().date(), dates.max().date()
@@ -212,7 +212,7 @@ class AnalyticsService:
                 allowed = set(normalize_sport_list(selected_types))
                 acts_df = acts_df[acts_df["category"].isin(allowed)]
             acts_df["date"] = pd.to_datetime(
-                acts_df.get("startDate"), errors="coerce"
+                acts_df.get("startDate"), errors="coerce", format="mixed"
             ).dt.normalize()
             mask = (acts_df["date"] >= pd.Timestamp(start_date)) & (
                 acts_df["date"] <= pd.Timestamp(end_date)
@@ -283,7 +283,7 @@ class AnalyticsService:
             # Planned effective date
             pm_df = pm_df.copy()
             pm_df["planned_date"] = pd.to_datetime(
-                pm_df.get("date"), errors="coerce"
+                pm_df.get("date"), errors="coerce", format="mixed"
             ).dt.normalize()
             if not link_dates.empty and "plannedSessionId" in pm_df.columns:
                 pm_df["plannedSessionId"] = pm_df["plannedSessionId"].astype(str)
@@ -293,7 +293,7 @@ class AnalyticsService:
                     how="left",
                 )
                 pm_df["effective_date"] = pd.to_datetime(
-                    pm_df.get("effective_date"), errors="coerce"
+                    pm_df.get("effective_date"), errors="coerce", format="mixed"
                 ).dt.normalize()
                 pm_df["date"] = pm_df["effective_date"].fillna(pm_df["planned_date"])
             else:
@@ -385,7 +385,7 @@ class AnalyticsService:
         planned_col = planned_col_map.get(metric_label, "distanceKm")
         if not pm_df.empty:
             pm_df = pm_df[pm_df.get("athleteId") == athlete_id]
-            pm_df["date"] = pd.to_datetime(pm_df.get("date"), errors="coerce").dt.normalize()
+            pm_df["date"] = pd.to_datetime(pm_df.get("date"), errors="coerce", format="mixed").dt.normalize()
             pm_df = pm_df[
                 (pm_df["date"] >= pd.Timestamp(start_date))
                 & (pm_df["date"] <= pd.Timestamp(end_date))
@@ -421,7 +421,7 @@ class AnalyticsService:
                 allowed = set(normalize_sport_list(selected_types))
                 acts_df = acts_df[acts_df["category"].isin(allowed)]
             acts_df["date"] = pd.to_datetime(
-                acts_df.get("startDate"), errors="coerce"
+                acts_df.get("startDate"), errors="coerce", format="mixed"
             ).dt.normalize()
             acts_df = acts_df[
                 (acts_df["date"] >= pd.Timestamp(start_date))
@@ -573,7 +573,7 @@ class AnalyticsService:
         if selected_types is not None:
             allowed = set(normalize_sport_list(selected_types))
             acts_df = acts_df[acts_df["category"].isin(allowed)]
-        acts_df["date"] = pd.to_datetime(acts_df.get("startDate"), errors="coerce").dt.normalize()
+        acts_df["date"] = pd.to_datetime(acts_df.get("startDate"), errors="coerce", format="mixed").dt.normalize()
         acts_df = acts_df[
             (acts_df["date"] >= pd.Timestamp(start_date))
             & (acts_df["date"] <= pd.Timestamp(end_date))

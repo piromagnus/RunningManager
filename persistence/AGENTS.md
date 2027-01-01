@@ -51,6 +51,7 @@ Available repositories:
 | `AthletesRepo` | athlete.csv | athleteId |
 | `SettingsRepo` | settings.csv | coachId |
 | `TokensRepo` | tokens.csv | athleteId |
+| `GarminPersonalDailyRepo` | garmin_personal_daily.csv | dailyRecordId |
 
 ## Adding New Tables
 

@@ -74,7 +74,7 @@ def build_gpx_export(
                     f"{elevation:.2f}"
                 )
         if time_col is not None and pd.notna(row[time_col]):
-            timestamp = pd.to_datetime(row[time_col], errors="coerce", utc=True)
+            timestamp = pd.to_datetime(row[time_col], errors="coerce", format="mixed", utc=True)
             if pd.notna(timestamp):
                 etree.SubElement(point, etree.QName(GPX_NAMESPACE, "time")).text = (
                     timestamp.isoformat().replace("+00:00", "Z")

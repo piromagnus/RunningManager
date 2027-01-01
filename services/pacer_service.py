@@ -37,7 +37,7 @@ class PacerService:
         self.planner = PlannerService(storage)
         from utils.config import load_config
         self.config = config or load_config()
-        self.speed_profile = SpeedProfileService(config=self.config)
+        self.speed_profile = SpeedProfileService(config=self.config, storage=storage)
         self.links_repo = RacePacingLinksRepo(storage)
         self.segmentation = SegmentationService(self.planner)
         self.preprocessor = PacerPreprocessor()

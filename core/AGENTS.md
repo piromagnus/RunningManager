@@ -13,7 +13,7 @@ Indispensable foundation of RunningManager. **Invariant**: `core/` MUST NEVER im
 | `core/time.py` | Vectorized UTC timestamp parser, `sort_by_timestamp`, ISO week helpers |
 | `core/events.py` | Typed `EventBus` (auto-skips handlers of disabled modules & emits telemetry) |
 | `core/telemetry.py` | Dual-sink action logging & usage telemetry (`telemetry_events` in DuckDB + rotated `data/logs/actions.jsonl`, secret redaction, rerun deduplication, used-vs-unused feature catalog) |
-| `core/storage/duckdb_store.py` | Embedded `DuckDBStore` + ZSTD Parquet datasets + CSV migration & portable export + `module_settings` |
+| `core/storage/duckdb_store.py` | Embedded `DuckDBStore` + ZSTD Parquet datasets (`_merge_into_parquet` is the only function allowed to replace a dataset file: it keeps pending `_delta_*` rows and row order) + CSV migration & portable export + `module_settings` |
 | `core/modules/contract.py` | `ModuleManifest`, `PageSpec`, `SlotContribution`, `EventSubscription` |
 | `core/modules/registry.py` | `ModuleRegistry` (toggles, dependencies, pages, UI slots, EventBus hooks) |
 | `core/ingestion/` | Shared FIT/GPX/TCX/GZ track parser, merge-safe helpers, cross-provider Garmin/Strava deduplication (`dedup.py`), and activity title/description edit & remote-proposal reconciliation (`metadata.py`) |

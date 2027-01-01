@@ -14,9 +14,10 @@ import pandas as pd
 
 from persistence.csv_storage import CsvStorage
 from persistence.repositories import AthletesRepo
+from services.activity_datasets import ActivityDatasets
 from services.planner_service import PlannerService
+from utils.coercion import safe_float_optional
 from utils.config import Config
-from utils.coercion import safe_float_optional, safe_int_optional
 from utils.metrics_formulas import compute_trimp_hr_reserve_from_profile
 
 
@@ -28,11 +29,12 @@ class LapMetricsService:
     def __post_init__(self) -> None:
         self._athletes = AthletesRepo(self.storage)
         self._planner = PlannerService(self.storage)
+        self.datasets = ActivityDatasets(self.config, self.storage)
 
     # ------------------------------------------------------------------
     # Public API
     def compute_and_store(self, athlete_id: str, detail: Dict[str, object]) -> Optional[Path]:
-        """Compute lap metrics for a Strava activity and persist them under laps/{activity}.csv."""
+        """Compute lap metrics for a Strava activity and persist them in the laps dataset."""
         activity_id = str(detail.get("id") or "").strip()
         if not activity_id:
             return None
@@ -52,22 +54,13 @@ class LapMetricsService:
                 rows.append(record)
 
         df = self._to_frame(rows)
-        path = self.config.laps_dir / f"{activity_id}.csv"
-        df.to_csv(path, index=False)
-        return path
+        if df.empty and self.datasets.uses_store:
+            return None
+        return self.datasets.save("laps", activity_id, df)
 
     def load(self, activity_id: str) -> Optional[pd.DataFrame]:
         """Load lap metrics for an activity if available."""
-        path = self.config.laps_dir / f"{activity_id}.csv"
-        if not path.exists():
-            return None
-        try:
-            df = pd.read_csv(path)
-        except Exception:
-            return None
-        if df.empty:
-            return df
-        return df
+        return self.datasets.load("laps", str(activity_id))
 
     # ------------------------------------------------------------------
     # Internal helpers

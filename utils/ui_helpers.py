@@ -8,7 +8,7 @@ Consolidates common UI utilities like dialog factories and rerun triggers.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 
 import streamlit as st
 
@@ -22,9 +22,9 @@ def get_dialog_factory() -> Optional[Callable]:
         Optional[Callable]: Dialog factory function or None if not available
     """
     if hasattr(st, "dialog"):
-        return getattr(st, "dialog")
+        return st.dialog
     if hasattr(st, "experimental_dialog"):
-        return getattr(st, "experimental_dialog")
+        return st.experimental_dialog
     return None
 
 

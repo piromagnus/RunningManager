@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from persistence.repositories import (
     SettingsRepo,
     WeeklyMetricsRepo,
 )
+from services.activity_datasets import ActivityDatasets
 from services.hr_zones_service import HrZonesService
 from services.interval_utils import normalize_steps
 from services.lap_metrics_service import LapMetricsService
@@ -38,6 +40,8 @@ from utils.config import Config, load_config
 from utils.constants import TRAINING_LOAD_CATEGORIES
 from utils.metrics_formulas import compute_trimp_hr_reserve_from_profile
 from utils.time import iso_week_start, to_date
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -60,9 +64,15 @@ class MetricsComputationService:
         self.athletes = AthletesRepo(self.storage)
         self.planner = PlannerService(self.storage)
         self.config = self.config or load_config()
-        self.speed_profile_service = self.speed_profile_service or SpeedProfileService(self.config)
+        self.speed_profile_service = self.speed_profile_service or SpeedProfileService(
+            self.config, storage=self.storage
+        )
         self.timeseries_service = self.timeseries_service or TimeseriesService(self.config, storage=self.storage)
         self.lap_metrics_service = self.lap_metrics_service or LapMetricsService(self.storage, self.config)
+        self.datasets = ActivityDatasets(self.config, self.storage)
+        # Filled by core.metrics.fast_rebuild so values already computed by its workers are reused
+        self._precomputed_hr_shift: Optional[dict[str, int]] = None
+        self._precomputed_descent_m: Optional[dict[str, float]] = None
         self._hr_zones_service_override = self.hr_zones_service
         self._bike_eq_cache: Optional[Tuple[float, float, float]] = None
         self._ski_eq_cache: Optional[Tuple[float, float, float]] = None
@@ -330,7 +340,7 @@ class MetricsComputationService:
         planned_df = self.sessions.list(athleteId=athlete_id)
         affected_date = dt.date.today()
         if not planned_df.empty and "date" in planned_df.columns:
-            parsed = pd.to_datetime(planned_df["date"], errors="coerce").dropna().dt.date
+            parsed = pd.to_datetime(planned_df["date"], errors="coerce", format="mixed").dropna().dt.date
             if not parsed.empty:
                 affected_date = parsed.min()
         self.recompute_planned_incremental(athlete_id, affected_date)
@@ -399,22 +409,25 @@ class MetricsComputationService:
             if not activity_id:
                 continue
             has_timeseries = self._to_bool(row.get("hasTimeseries"))
-            if has_timeseries and (self.config.timeseries_dir / f"{activity_id}.csv").exists():
-                metrics_ts_path = self.config.metrics_ts_dir / f"{activity_id}.csv"
-                if not metrics_ts_path.exists():
+            if has_timeseries and not self.datasets.exists("timeseries", activity_id):
+                LOGGER.error(
+                    "Activity %s is flagged hasTimeseries but its timeseries is missing; "
+                    "run `python -m services.data_integrity_service --repair`",
+                    activity_id,
+                )
+            elif has_timeseries:
+                if not self.datasets.exists("metrics_ts", activity_id):
                     try:
                         self.speed_profile_service.compute_all_metrics_ts(activity_id)
                     except Exception:
-                        pass
-                speed_profile_path = self.config.speed_profile_dir / f"{activity_id}.csv"
-                if not speed_profile_path.exists():
+                        LOGGER.exception("Could not compute metrics_ts for activity %s", activity_id)
+                if not self.datasets.exists("speed_profil", activity_id):
                     try:
                         self.speed_profile_service.compute_and_store_speed_profile(activity_id)
                     except Exception:
-                        pass
+                        LOGGER.exception("Could not compute the speed profile of activity %s", activity_id)
 
-            laps_path = self.config.laps_dir / f"{activity_id}.csv"
-            if laps_path.exists():
+            if self.datasets.exists("laps", activity_id):
                 continue
             athlete_id = str(row.get("athleteId") or "").strip()
             if not athlete_id:
@@ -425,7 +438,7 @@ class MetricsComputationService:
             try:
                 self.lap_metrics_service.compute_and_store(athlete_id, detail)
             except Exception:
-                pass
+                LOGGER.exception("Could not compute laps for activity %s", activity_id)
 
     def _ensure_hr_zones(self, activity_ids: Sequence[str]) -> None:
         """Backfill HR zone borders only for impacted activities that lack valid borders."""
@@ -471,7 +484,7 @@ class MetricsComputationService:
                     to_date=to_d if is_small_subset else None,
                 )
             except Exception:
-                pass
+                LOGGER.exception("Could not backfill HR zones of athlete %s", athlete_id)
 
     def _zone_service(self) -> HrZonesService:
         if self._hr_zones_service_override is not None:
@@ -511,7 +524,7 @@ class MetricsComputationService:
             if working.empty:
                 return False
         else:
-            working["startDate"] = pd.to_datetime(working["startDate"], errors="coerce").dt.date
+            working["startDate"] = pd.to_datetime(working["startDate"], errors="coerce", format="mixed").dt.date
             working = working[working["startDate"].notna() & (working["startDate"] >= from_date)]
             if working.empty:
                 return False
@@ -653,12 +666,12 @@ class MetricsComputationService:
         cutoff_week_start = iso_week_start(start_date).date()
         # Filter inputs to >= cutoff_week_start before aggregating (avoids re-aggregating years of untouched weeks)
         if not actual_metrics_df.empty and "startDate" in actual_metrics_df.columns:
-            a_dates = pd.to_datetime(actual_metrics_df["startDate"], errors="coerce").dt.date
+            a_dates = pd.to_datetime(actual_metrics_df["startDate"], errors="coerce", format="mixed").dt.date
             actual_slice = actual_metrics_df[a_dates.isna() | (a_dates >= cutoff_week_start)]
         else:
             actual_slice = actual_metrics_df
         if not planned_metrics_df.empty and "date" in planned_metrics_df.columns:
-            p_dates = pd.to_datetime(planned_metrics_df["date"], errors="coerce").dt.date
+            p_dates = pd.to_datetime(planned_metrics_df["date"], errors="coerce", format="mixed").dt.date
             planned_slice = planned_metrics_df[p_dates.isna() | (p_dates >= cutoff_week_start)]
         else:
             planned_slice = planned_metrics_df
@@ -673,7 +686,7 @@ class MetricsComputationService:
         else:
             recomputed_full = recomputed_full.copy()
             recomputed_full["_week_date"] = pd.to_datetime(
-                recomputed_full["weekStartDate"], errors="coerce"
+                recomputed_full["weekStartDate"], errors="coerce", format="mixed"
             ).dt.date
             recomputed_tail = recomputed_full[
                 (recomputed_full["_week_date"].isna())
@@ -690,7 +703,7 @@ class MetricsComputationService:
 
         existing_weekly = existing_weekly.copy()
         existing_weekly["_week_date"] = pd.to_datetime(
-            existing_weekly["weekStartDate"], errors="coerce"
+            existing_weekly["weekStartDate"], errors="coerce", format="mixed"
         ).dt.date
         existing_prefix = existing_weekly[
             (existing_weekly["_week_date"].isna())
@@ -700,7 +713,7 @@ class MetricsComputationService:
         merged = pd.concat([existing_prefix, recomputed_tail], ignore_index=True)
         if merged.empty:
             return pd.DataFrame(columns=self.weekly_repo.headers)
-        merged["_sort_week"] = pd.to_datetime(merged["weekStartDate"], errors="coerce")
+        merged["_sort_week"] = pd.to_datetime(merged["weekStartDate"], errors="coerce", format="mixed")
         merged = merged.sort_values(["_sort_week", "isoYear", "isoWeek"]).drop(columns=["_sort_week"])
         return merged[self.weekly_repo.headers]
 
@@ -715,7 +728,7 @@ class MetricsComputationService:
             if existing_daily.empty:
                 return pd.DataFrame(columns=self.daily_repo.headers)
             existing_daily = existing_daily.copy()
-            existing_daily["_date"] = pd.to_datetime(existing_daily["date"], errors="coerce").dt.date
+            existing_daily["_date"] = pd.to_datetime(existing_daily["date"], errors="coerce", format="mixed").dt.date
             prefix = existing_daily[
                 (existing_daily["_date"].isna()) | (existing_daily["_date"] < start_date)
             ].drop(columns=["_date"])
@@ -729,7 +742,7 @@ class MetricsComputationService:
         lookback_start = start_date - dt.timedelta(days=27)
         context_metrics = actual_metrics_df.copy()
         context_metrics["_start_date"] = pd.to_datetime(
-            context_metrics.get("startDate"), errors="coerce"
+            context_metrics.get("startDate"), errors="coerce", format="mixed"
         ).dt.date
         context_metrics = context_metrics[
             context_metrics["_start_date"].notna() & (context_metrics["_start_date"] >= lookback_start)
@@ -743,7 +756,7 @@ class MetricsComputationService:
             recomputed_tail = pd.DataFrame(columns=self.daily_repo.headers)
         else:
             recomputed_full = recomputed_full.copy()
-            recomputed_full["_date"] = pd.to_datetime(recomputed_full["date"], errors="coerce").dt.date
+            recomputed_full["_date"] = pd.to_datetime(recomputed_full["date"], errors="coerce", format="mixed").dt.date
             recomputed_tail = recomputed_full[
                 (recomputed_full["_date"].isna()) | (recomputed_full["_date"] >= start_date)
             ].drop(columns=["_date"])
@@ -756,7 +769,7 @@ class MetricsComputationService:
             )
 
         existing_daily = existing_daily.copy()
-        existing_daily["_date"] = pd.to_datetime(existing_daily["date"], errors="coerce").dt.date
+        existing_daily["_date"] = pd.to_datetime(existing_daily["date"], errors="coerce", format="mixed").dt.date
         existing_prefix = existing_daily[
             (existing_daily["_date"].isna()) | (existing_daily["_date"] < start_date)
         ].drop(columns=["_date"])
@@ -764,7 +777,7 @@ class MetricsComputationService:
         merged = pd.concat([existing_prefix, recomputed_tail], ignore_index=True)
         if merged.empty:
             return pd.DataFrame(columns=self.daily_repo.headers)
-        merged["_sort_date"] = pd.to_datetime(merged["date"], errors="coerce")
+        merged["_sort_date"] = pd.to_datetime(merged["date"], errors="coerce", format="mixed")
         merged = merged.sort_values(["_sort_date", "dailyId"]).drop(columns=["_sort_date"])
         return merged[self.daily_repo.headers]
 
@@ -1074,7 +1087,7 @@ class MetricsComputationService:
         filtered = filtered[
             filtered["category"].astype(str).str.upper().isin(TRAINING_LOAD_CATEGORIES)
         ]
-        filtered["date"] = pd.to_datetime(filtered["startDate"], errors="coerce")
+        filtered["date"] = pd.to_datetime(filtered["startDate"], errors="coerce", format="mixed")
         filtered = filtered.dropna(subset=["date"])
         if filtered.empty:
             return pd.DataFrame(columns=self.daily_repo.headers)
@@ -1154,7 +1167,7 @@ class MetricsComputationService:
                 ]
             )
         working = df.copy()
-        working["date"] = pd.to_datetime(working[date_column], errors="coerce")
+        working["date"] = pd.to_datetime(working[date_column], errors="coerce", format="mixed")
         working = working.dropna(subset=["date"])
         if working.empty:
             return pd.DataFrame(
@@ -1377,7 +1390,7 @@ class MetricsComputationService:
         for loop_index, loop in enumerate(loops):
             actions = loop.get("actions") or []
             repeats = max(1, safe_int(loop.get("repeats")) or 1)
-            for rep_index in range(repeats):
+            for _ in range(repeats):
                 for action in actions:
                     sec = safe_int(action.get("sec"))
                     if sec <= 0:
@@ -1504,7 +1517,9 @@ class MetricsComputationService:
             return []
         ordered = activities_df.copy()
         if "startTime" in ordered.columns:
-            ordered["_start"] = pd.to_datetime(ordered["startTime"], errors="coerce")
+            ordered["_start"] = pd.to_datetime(
+                ordered["startTime"], errors="coerce", format="mixed", utc=True
+            )
             ordered = ordered.sort_values("_start", ascending=False, na_position="last")
         samples: List[Tuple[float, float]] = []
         for _, row in ordered.iterrows():

@@ -26,7 +26,7 @@ def parse_timestamp(value: Any) -> pd.Timestamp:
     text = str(value).strip()
     if not text:
         return pd.NaT
-    ts = pd.to_datetime(text, utc=True, errors="coerce")
+    ts = pd.to_datetime(text, utc=True, errors="coerce", format="mixed")
     return ts if pd.notna(ts) else pd.NaT
 
 

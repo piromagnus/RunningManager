@@ -9,6 +9,7 @@ quick-open) and the `ActivitiesImported` incremental fingerprint hook.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -25,6 +26,8 @@ from modules.similar_activities.charts import (
 )
 from modules.similar_activities.progression import compute_longitudinal_trend
 from modules.similar_activities.service import SimilarActivitiesService
+
+LOGGER = logging.getLogger(__name__)
 
 MODULE_ID = "similar_activities"
 
@@ -176,7 +179,7 @@ def render_progression_block(
                 st.rerun()
 
     show = comparable.copy()
-    show["_date"] = pd.to_datetime(_col(show, "startTime"), errors="coerce", utc=True)
+    show["_date"] = pd.to_datetime(_col(show, "startTime"), errors="coerce", format="mixed", utc=True)
     show = show.sort_values("_date", ascending=False)
     table = pd.DataFrame(
         {
@@ -200,7 +203,8 @@ def render_progression_block(
         with st.expander("📂 Ouvrir une activité comparable", expanded=False):
             for _, row in show.head(10).iterrows():
                 aid = str(row["activityId"])
-                label = f"{str(row.get('name') or 'Activité')[:38]} — {row['_date'].strftime('%d/%m/%Y')}"
+                date_label = row["_date"].strftime("%d/%m/%Y") if pd.notna(row["_date"]) else "date inconnue"
+                label = f"{str(row.get('name') or 'Activité')[:38]} — {date_label}"
                 if st.button(label, key=f"{key_prefix}_open_{aid}", width="stretch"):
                     st.session_state["selected_activity_id"] = aid
                     st.session_state["activity_detail_id"] = aid
@@ -282,4 +286,4 @@ def on_activities_imported(api: Any, event: DomainEvent) -> None:
         svc = SimilarActivitiesService(api)
         svc.ensure_fingerprints(str(event.athlete_id), activity_ids=[str(a) for a in event.activity_ids])
     except Exception:
-        pass
+        LOGGER.exception("Could not fingerprint imported activities")

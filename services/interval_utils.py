@@ -9,7 +9,6 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any, Dict, List, Optional
 
-
 Action = Dict[str, Any]
 Loop = Dict[str, Any]
 Steps = Dict[str, Any]

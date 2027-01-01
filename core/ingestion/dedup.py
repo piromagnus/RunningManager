@@ -51,8 +51,12 @@ _SPORT_FAMILY_MAP: Dict[str, str] = {
     "SWIMMING": "swim",
     "LAPSWIMMING": "swim",
     "OPENWATERSWIMMING": "swim",
+    "ROCKCLIMBING": "climb",
+    "INDOORCLIMBING": "climb",
+    "BOULDERING": "climb",
 }
 
+SAME_START_TOLERANCE_SEC = 20.0  # one watch recording: no second workout can start this close
 DIRECT_TIME_TOLERANCE_SEC = 180.0  # 3 min (clock skew / privacy-zone trim)
 TZ_SHIFT_TOLERANCE_SEC = 60.0  # exact local-vs-UTC offset (<= 1 min drift)
 TZ_SHIFT_MAX_SEC = 14 * 3600.0
@@ -104,7 +108,7 @@ def _parse_epoch_seconds(value: Any) -> Optional[float]:
         try:
             parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
-            ts_pd = pd.to_datetime(raw, errors="coerce", utc=True)
+            ts_pd = pd.to_datetime(raw, errors="coerce", format="mixed", utc=True)
             if pd.isna(ts_pd):
                 return None
             return float(ts_pd.timestamp())
@@ -233,6 +237,9 @@ def _match_score(
         dur_ok = _duration_compatible(
             existing.elapsed_sec, existing.moving_sec, elapsed_sec, moving_sec, strict=False
         )
+        # Providers count pauses and ski lifts differently, so one of distance or duration may disagree
+        if best_direct <= SAME_START_TOLERANCE_SEC and (dist_ok or dur_ok):
+            return best_direct
         if dist_ok is False or dur_ok is False:
             return None
         # Require at least one positive metric confirmation (or both missing -> exact same timestamp <= 60 s)
@@ -324,6 +331,25 @@ class ActivityMatchIndex:
                 best_score = score
                 best_id = existing.activity_id
         return best_id
+
+
+def overlaps_other_provider(incoming: Mapping[str, Any], activities_df: pd.DataFrame) -> bool:
+    """True when another provider already has an activity recorded at the same local time.
+
+    Broader than `find_duplicate`: also catches the legs of a multisport activity.
+    """
+    start = _parse_epoch_seconds(incoming.get("startTime"))
+    if start is None or activities_df.empty:
+        return False
+    end = start + (_to_float(incoming.get("elapsedSec")) or 0.0)
+    source = str(incoming.get("source") or "").strip().lower()
+    for row in activities_df[["source", "startTime", "elapsedSec"]].to_dict("records"):
+        other = _parse_epoch_seconds(row["startTime"])
+        if other is None or str(row["source"] or "").strip().lower() == source:
+            continue
+        if start < other + (_to_float(row["elapsedSec"]) or 0.0) and other < end:
+            return True
+    return False
 
 
 def find_duplicate_pairs(activities_df: pd.DataFrame) -> List[Tuple[str, str]]:

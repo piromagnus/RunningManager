@@ -66,7 +66,7 @@ def build_segmented_elevation_option(
             from modules.climbs.segmentation import _compute_step_distances_m
 
             if "timestamp" in df.columns:
-                df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)
+                df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", format="mixed", utc=True)
                 df = df.sort_values("timestamp").reset_index(drop=True)
                 dt_sec = df["timestamp"].diff().dt.total_seconds().to_numpy(dtype=float)
                 dt_sec = np_clip_dt(dt_sec)
@@ -75,7 +75,7 @@ def build_segmented_elevation_option(
             step_m = _compute_step_distances_m(df, dt_sec)
             df["cumDistKm"] = pd.Series(step_m).cumsum() / 1000.0
         elif "paceKmh" in df.columns and "timestamp" in df.columns:
-            df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)
+            df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", format="mixed", utc=True)
             df = df.sort_values("timestamp").reset_index(drop=True)
             dt_sec = df["timestamp"].diff().dt.total_seconds().fillna(0.0).clip(0.0, 300.0)
             pace = pd.to_numeric(df["paceKmh"], errors="coerce").fillna(0.0)

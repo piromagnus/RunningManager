@@ -6,6 +6,7 @@ Strava OAuth2 integration and manual sync service.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -19,7 +20,7 @@ import pandas as pd
 import portalocker
 import requests
 
-from core.ingestion.dedup import ActivityMatchIndex
+from core.ingestion.dedup import ActivityMatchIndex, overlaps_other_provider
 from persistence.csv_storage import CsvStorage
 from persistence.repositories import ActivitiesRepo, SettingsRepo, TokensRepo
 from services.hr_zones_service import HrZonesService
@@ -40,6 +41,7 @@ from utils.constants import (
     STRAVA_TOKEN_URL,
 )
 from utils.crypto import decrypt_text, encrypt_text, get_fernet
+from utils.helpers import write_json_atomic
 from utils.strava_merge import (
     merge_activity_row_updates,
     merge_fill_empty,
@@ -144,8 +146,8 @@ class StravaService:
         self.settings = SettingsRepo(self.storage)
         self.tokens = TokensRepo(self.storage)
         self.lap_metrics = LapMetricsService(self.storage, self.config)
-        self.speed_profile_service = SpeedProfileService(self.config)
-        self.ts_service = TimeseriesService(self.config)
+        self.speed_profile_service = SpeedProfileService(self.config, storage=self.storage)
+        self.ts_service = TimeseriesService(self.config, storage=self.storage)
         self._fernet = None
         self._rate_log_path = self.storage.base_dir / "strava_api_log.json"
 
@@ -469,7 +471,7 @@ class StravaService:
         try:
             start_date = pd.to_datetime(
                 detail.get("start_date_local") or detail.get("start_date"),
-                errors="coerce",
+                errors="coerce", format="mixed",
             )
             if pd.notna(start_date):
                 created_start_dates.append(start_date.date())
@@ -513,6 +515,46 @@ class StravaService:
     def sync_last_14_days(self, athlete_id: str) -> List[str]:
         return self.sync_last_n_days(athlete_id, 14)
 
+    def _rows_from_raw_cache(self, athlete_id: str) -> tuple[List[Dict[str, Any]], List[str]]:
+        """Return every activities row refreshed from the raw Strava files, and the Strava IDs refreshed.
+
+        Keeps what the raw files do not know: other athletes, Garmin activities, and the user's own
+        names, descriptions and race links. A Strava activity already merged into a Garmin one is skipped.
+        """
+        existing_df = self.activities.list()
+        rows: Dict[str, Dict[str, Any]] = {str(r["activityId"]): r for r in existing_df.to_dict("records")}
+        own = existing_df[existing_df["athleteId"].astype(str) == str(athlete_id)] if rows else existing_df
+        match_index = ActivityMatchIndex(own)
+        refreshed: List[str] = []
+        raw_dir = self.config.raw_strava_dir
+        for path in sorted(raw_dir.glob("*.json")) if raw_dir.exists() else []:
+            try:
+                detail = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                LOGGER.warning("Unreadable raw Strava file %s", path, exc_info=True)
+                continue
+            detail.setdefault("id", path.stem)
+            activity_id = str(detail["id"])
+            mapped = self._map_activity_row(detail, athlete_id, self._timeseries_exists(activity_id), path)
+            current = rows.get(activity_id)
+            if current is None:
+                starts = (detail.get("start_date"), detail.get("start_date_local"))
+                if match_index.find_duplicate(mapped, extra_start_times=starts) is not None:
+                    continue
+                if overlaps_other_provider(mapped, own):
+                    continue
+                rows[activity_id] = mapped
+                match_index.add(mapped)
+            else:
+                known = {k: v for k, v in mapped.items() if v is not None and v != ""}
+                for user_field in ("source", "name", "description"):
+                    if str(current.get(user_field) or "").strip() not in {"", "nan"}:
+                        known.pop(user_field, None)
+                rows[activity_id] = {**current, **known}
+            self.lap_metrics.compute_and_store(athlete_id, detail)
+            refreshed.append(activity_id)
+        return list(rows.values()), refreshed
+
     def rebuild_from_cache(
         self, athlete_id: str, progress_callback: Optional[Callable[[int, int, str], None]] = None
     ) -> List[str]:
@@ -525,46 +567,13 @@ class StravaService:
             athlete_id: The athlete ID to rebuild activities for
             progress_callback: Optional callback(current, total, activity_id) for metrics_ts
         """
-        raw_dir = self.config.raw_strava_dir
-        headers = self.activities.headers
-        rows: List[Dict[str, Any]] = []
-        activity_ids: List[str] = []
+        # The lock covers the read too: an edit made meanwhile in the UI must not be overwritten
+        with self.storage.exclusive() if hasattr(self.storage, "exclusive") else contextlib.nullcontext():
+            rows, activity_ids = self._rows_from_raw_cache(athlete_id)
+            df = pd.DataFrame(rows, columns=self.activities.headers)
+            self.activities.storage.write_csv(self.activities.file_name, df)
+        athlete_rows = [r for r in rows if str(r.get("athleteId")) == str(athlete_id)]
 
-        # Load existing activities to preserve those not in cache
-        existing_df = self.activities.list()
-        
-        # Rebuild from cache
-        if raw_dir.exists():
-            for path in sorted(raw_dir.glob("*.json")):
-                try:
-                    with path.open("r", encoding="utf-8") as fh:
-                        detail = json.load(fh)
-                except Exception:
-                    continue
-                activity_id = str(detail.get("id") or path.stem)
-                activity_ids.append(activity_id)
-                has_timeseries = (self.config.timeseries_dir / f"{activity_id}.csv").exists()
-                self.lap_metrics.compute_and_store(athlete_id, detail)
-                row = self._map_activity_row(detail, athlete_id, has_timeseries, path)
-                rows.append(row)
-        
-        # Merge with existing activities (preserve activities not in cache but filter by athlete)
-        if not existing_df.empty:
-            existing_df = existing_df[existing_df.get("athleteId") == athlete_id].copy()
-            for _, existing_row in existing_df.iterrows():
-                existing_id = str(existing_row.get("activityId", ""))
-                if existing_id and existing_id not in activity_ids:
-                    # Preserve existing activity row
-                    rows.append(existing_row.to_dict())
-        
-        # Write merged activities
-        df = pd.DataFrame(rows, columns=headers if rows else None)
-        if df.empty:
-            df = pd.DataFrame(columns=headers)
-        else:
-            df = df[headers]
-        self.activities.storage.write_csv(self.activities.file_name, df)
-        
         # Fast path on DuckDB + Parquet ZSTD: single-pass parallel cache rebuild (~100x faster)
         if hasattr(self.storage, "write_activity_dataset_batch"):
             from core.metrics.fast_rebuild import rebuild_cache_parallel
@@ -575,7 +584,7 @@ class StravaService:
                 athlete_id=athlete_id,
                 progress_callback=progress_callback,
             )
-            return [str(r.get("activityId")) for r in rows if r.get("activityId")]
+            return [str(r.get("activityId")) for r in athlete_rows if r.get("activityId")]
 
         # Clear metrics_ts files for all activities with timeseries (force recomputation)
         metrics_ts_dir = self.config.metrics_ts_dir
@@ -652,7 +661,7 @@ class StravaService:
             metrics_service.recompute_for_activities(all_activity_ids)
         
         # Return all activities processed (from cache + existing)
-        return [str(r.get("activityId")) for r in rows if r.get("activityId")]
+        return [str(r.get("activityId")) for r in athlete_rows if r.get("activityId")]
 
     # --- OAuth helpers ----------------------------------------------
     def _ensure_access_token(self, athlete_id: str) -> Dict[str, Any]:
@@ -767,10 +776,7 @@ class StravaService:
     def _save_raw_activity(self, detail: Dict[str, Any]) -> Path:
         activity_id = str(detail.get("id"))
         path = self.config.raw_strava_dir / f"{activity_id}.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as fh:
-            json.dump(detail, fh, ensure_ascii=False)
-        return path
+        return write_json_atomic(path, detail)
 
     def merge_and_save_raw(
         self, activity_id: str, incoming: Dict[str, Any]

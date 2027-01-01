@@ -36,7 +36,13 @@ dependencies = [
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "F", "I"]
+# B: likely bugs, NPY: numpy 2 errors, PLE: runtime errors
+select = ["E", "F", "I", "B", "NPY", "PLE"]
+ignore = ["B905"]  # zip() without strict=: 20 existing calls, to review one by one
+
+[tool.ruff.lint.per-file-ignores]
+"tests/conftest.py" = ["E402"]  # stubs must be installed before the imports
+"tests/*" = ["B023"]  # closures are called before the loop moves on
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

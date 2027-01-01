@@ -253,7 +253,7 @@ class ActivityFeedService:
 
         sessions = sessions.copy()
         sessions["plannedSessionId"] = sessions["plannedSessionId"].astype(str)
-        sessions["date"] = pd.to_datetime(sessions["date"], errors="coerce").dt.date
+        sessions["date"] = pd.to_datetime(sessions["date"], errors="coerce", format="mixed").dt.date
         sessions = sessions.dropna(subset=["date"])
 
         if reference_date is None:

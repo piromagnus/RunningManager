@@ -338,7 +338,7 @@ def build_filtered_out_sports_summary(
     if start_date is not None or end_date is not None:
         dcol = date_col if date_col in df.columns else ("startTime" if "startTime" in df.columns else None)
         if dcol is not None:
-            dts = pd.to_datetime(df[dcol], errors="coerce").dt.normalize()
+            dts = pd.to_datetime(df[dcol], errors="coerce", format="mixed").dt.normalize()
             if start_date is not None:
                 df = df[dts >= pd.Timestamp(start_date)]
                 dts = dts.loc[df.index]
@@ -412,7 +412,7 @@ def build_sport_filtered_daily_metrics(
     if df.empty:
         return pd.DataFrame(columns=empty_cols)
 
-    df["_date"] = pd.to_datetime(df.get("startDate"), errors="coerce").dt.normalize()
+    df["_date"] = pd.to_datetime(df.get("startDate"), errors="coerce", format="mixed").dt.normalize()
     df = df[df["_date"].notna()]
     if df.empty:
         return pd.DataFrame(columns=empty_cols)

@@ -29,6 +29,7 @@ from modules.climbs.segmentation import (
     vma_group_for_sport,
     vma_group_sports,
 )
+from utils.coercion import safe_float
 
 LOGGER = logging.getLogger(__name__)
 
@@ -137,8 +138,8 @@ class ClimbsService:
                 row = ath[ath["athleteId"].astype(str) == str(athlete_id)]
                 if not row.empty:
                     r = row.iloc[0]
-                    hr_rest = float(pd.to_numeric(r.get("hrRest"), errors="coerce") or 55.0)
-                    hr_max = float(pd.to_numeric(r.get("hrMax"), errors="coerce") or 195.0)
+                    hr_rest = safe_float(r.get("hrRest"), 55.0) or 55.0
+                    hr_max = safe_float(r.get("hrMax"), 195.0) or 195.0
         except Exception:
             pass
         return hr_rest, hr_max

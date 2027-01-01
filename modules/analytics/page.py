@@ -80,7 +80,7 @@ def render_analytics_page(api: Any) -> None:
             )
             if not df.empty and x_col in df.columns:
                 df = df.copy()
-                df[x_col] = pd.to_datetime(df[x_col], errors="coerce").dt.strftime("%Y-%m-%d")
+                df[x_col] = pd.to_datetime(df[x_col], errors="coerce", format="mixed").dt.strftime("%Y-%m-%d")
             return df
 
         dist_df = _load_metric("Distance")

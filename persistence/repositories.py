@@ -6,6 +6,7 @@ Repository layer for CSV-backed storage.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -75,6 +76,11 @@ class BaseRepo:
         self.storage.upsert(self.file_name, [self.id_column], row)
 
     def delete(self, entity_id: str) -> None:
+        # Hold the lock from read to write, or a row added meanwhile by another session is lost
+        with self.storage.exclusive() if hasattr(self.storage, "exclusive") else nullcontext():
+            self._delete_unlocked(entity_id)
+
+    def _delete_unlocked(self, entity_id: str) -> None:
         df = self.storage.read_csv(self.file_name)
         if df.empty or self.id_column not in df.columns:
             return
@@ -484,4 +490,50 @@ class TokensRepo(BaseRepo):
                 "expiresAt",
             ],
             id_column="athleteId",  # together with provider acts as composite; use upsert with both
+        )
+
+
+class GarminPersonalDailyRepo(BaseRepo):
+    """Normalized daily wellness/biometrics snapshots collected via Garmin Personal API."""
+
+    def __init__(self, storage: CsvStorage):
+        super().__init__(
+            storage,
+            "garmin_personal_daily.csv",
+            [
+                "dailyRecordId",
+                "athleteId",
+                "date",
+                "steps",
+                "distanceM",
+                "activeKcal",
+                "bmrKcal",
+                "restingHr",
+                "minHr",
+                "maxHr",
+                "avgStress",
+                "maxStress",
+                "bodyBatteryMin",
+                "bodyBatteryMax",
+                "bodyBatteryCharged",
+                "bodyBatteryDrained",
+                "sleepSec",
+                "deepSleepSec",
+                "lightSleepSec",
+                "remSleepSec",
+                "awakeSec",
+                "sleepScore",
+                "hrvLastNightAvg",
+                "hrvWeeklyAvg",
+                "hrvStatus",
+                "vo2Max",
+                "fitnessAge",
+                "weightKg",
+                "bodyFatPct",
+                "hydrationMl",
+                "spo2Avg",
+                "respirationAvg",
+                "updatedAt",
+            ],
+            id_column="dailyRecordId",
         )

@@ -40,6 +40,10 @@ Pruned, high-signal pytest suite (weighted set cover over mutation kill matrix +
 | `test_garmin_archive_service.py` | Garmin GDPR / FIT ZIP merge-safe import |
 | `test_series_filters.py` | Timeseries outlier filtering |
 | `test_time_ids.py` | Timezone & ID helpers |
+| `test_storage_integrity.py` | Data loss, shuffled points, types, concurrency, repair, laps, duplicates across providers |
+| `test_garmin_original_files.py` | FIT laps and series, resumable download, repair, Personal API sync |
+| `test_static_guards.py` | Project lints: one rule per past bug, shrinking allowlists, and ruff |
+| `test_pages_smoke.py` | Opens every page and every activity tab on a small Garmin + Strava dataset |
 
 ## conftest.py
 

@@ -202,7 +202,7 @@ def compute_ctl_atl_tsb(
     if daily_df.empty:
         return pd.DataFrame(columns=["date", "load", "ctl", "atl", "tsb"])
     working = daily_df.copy()
-    working["date"] = pd.to_datetime(working["date"], errors="coerce")
+    working["date"] = pd.to_datetime(working["date"], errors="coerce", format="mixed")
     working = working.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
     values = pd.to_numeric(working.get(load_col), errors="coerce").fillna(0.0).to_numpy()
     working["load"] = values
@@ -340,7 +340,7 @@ def prepare_raw_timeseries_for_segments(
 
     has_real_timestamps = False
     if "timestamp" in df.columns:
-        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)
+        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", format="mixed", utc=True)
         df = df.sort_values("timestamp", na_position="last").reset_index(drop=True)
         duration = df["timestamp"].diff().dt.total_seconds()
         duration = duration.fillna(0.0).clip(lower=0.0, upper=120.0)
@@ -1233,7 +1233,7 @@ def compute_redi_load_features(
     if daily_df.empty:
         return pd.DataFrame(columns=["date", f"{prefix}RediSlow", f"{prefix}RediFast"])
     working = daily_df.copy()
-    working["date"] = pd.to_datetime(working["date"], errors="coerce")
+    working["date"] = pd.to_datetime(working["date"], errors="coerce", format="mixed")
     working = working.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
     values = pd.to_numeric(working.get(load_col), errors="coerce").fillna(0.0).to_numpy()
     slow_col = f"{prefix}RediSlow"
@@ -1256,7 +1256,7 @@ def attach_previous_daily_features(
         return result
 
     daily = daily_features_df.copy()
-    daily["date"] = pd.to_datetime(daily["date"], errors="coerce")
+    daily["date"] = pd.to_datetime(daily["date"], errors="coerce", format="mixed")
     daily = daily.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
     if feature_cols is None:
         feature_cols = [col for col in daily.columns if col != "date"]
@@ -1264,7 +1264,7 @@ def attach_previous_daily_features(
 
     feature_rows: list[dict[str, object]] = []
     for _, row in result.iterrows():
-        activity_date = pd.to_datetime(row.get(activity_date_col), errors="coerce")
+        activity_date = pd.to_datetime(row.get(activity_date_col), errors="coerce", format="mixed")
         payload: dict[str, object] = {"activityId": str(row.get("activityId", ""))}
         if pd.isna(activity_date):
             for col in feature_cols:

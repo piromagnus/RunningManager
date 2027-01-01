@@ -8,8 +8,23 @@ Consolidates helper functions used across multiple modules.
 
 from __future__ import annotations
 
+import json
 import math
-from typing import Any, Dict, Optional
+import os
+from pathlib import Path
+from typing import Any, Dict
+
+
+def write_json_atomic(path: Path, payload: Any) -> Path:
+    """Write JSON through a temporary file, so a crash never leaves a truncated file behind."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
 
 
 def default_template_title(session: Dict[str, Any]) -> str:

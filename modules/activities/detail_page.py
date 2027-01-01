@@ -10,45 +10,16 @@ from __future__ import annotations
 
 from typing import Any
 
-import pandas as pd
-import pydeck as pdk
 import streamlit as st
 
 from core.ingestion.metadata import ActivityMetadataService
 from core.metrics import MetricsEngine
 from core.sports import normalize_sport_type
 from core.ui.components import render_back_button, render_kpi_row, render_slot_tabs
-from core.ui.echarts import render_echarts
-from modules.activities.charts import build_elevation_option, build_timeseries_option
+from modules.activities.detail_tabs import render_laps_tab, render_overview_tab
 from services.activity_detail_service import ActivityDetailService
 from utils.formatting import fmt_decimal, fmt_km, fmt_m, format_duration
 from utils.gpx_export import build_gpx_export
-
-
-def _render_gps_map(ts_df: pd.DataFrame) -> None:
-    if ts_df.empty or not {"lat", "lon"}.issubset(ts_df.columns):
-        st.info("Aucune trace GPS exploitable pour cette activité.")
-        return
-    coords = ts_df[["lat", "lon"]].apply(pd.to_numeric, errors="coerce").dropna()
-    coords = coords[coords["lat"].between(-90, 90) & coords["lon"].between(-180, 180)]
-    if len(coords) < 2:
-        st.info("Trace GPS insuffisante (< 2 points).")
-        return
-    path_data = [{"path": coords[["lon", "lat"]].values.tolist()}]
-    layer = pdk.Layer(
-        "PathLayer",
-        data=path_data,
-        get_path="path",
-        get_color=[249, 115, 22],
-        width_scale=4,
-        width_min_pixels=3,
-    )
-    view = pdk.ViewState(
-        latitude=float(coords["lat"].mean()),
-        longitude=float(coords["lon"].mean()),
-        zoom=12,
-    )
-    st.pydeck_chart(pdk.Deck(layers=[layer], initial_view_state=view), width="stretch")
 
 
 def render_activity_detail_page(api: Any) -> None:
@@ -71,16 +42,18 @@ def render_activity_detail_page(api: Any) -> None:
 
     athlete_id = None
     sport_type = ""
+    has_timeseries_flag = False
     if not acts.empty and "activityId" in acts.columns:
         match = acts[acts["activityId"].astype(str) == activity_id]
         if not match.empty:
             athlete_id = str(match.iloc[0].get("athleteId") or "") or None
             sport_type = str(match.iloc[0].get("sportType") or "")
+            has_timeseries_flag = str(match.iloc[0].get("hasTimeseries")).strip().lower() in {"true", "1", "1.0"}
 
     detail_svc = ActivityDetailService(api.store, api.config)
     try:
         detail = detail_svc.get_detail(athlete_id, activity_id)
-    except Exception:
+    except ValueError:
         st.error(f"Activité `{activity_id}` introuvable.")
         return
 
@@ -226,19 +199,16 @@ def render_activity_detail_page(api: Any) -> None:
             with col:
                 contrib.render(api, ctx)
 
-    # Tabs: Core Timeseries & Map + dynamic module tabs (planner, race_pacing, hr_zones, speed_profile)
-    def _render_overview_tab() -> None:
-        if ts_df.empty:
-            st.info("Aucune série temporelle enregistrée pour cette activité.")
-            return
-        render_echarts(build_timeseries_option(ts_df), height=320, key=f"ts_{activity_id}")
-        render_echarts(build_elevation_option(ts_df, sport=sport_norm), height=260, key=f"el_{activity_id}")
-        with st.expander("🗺️ Carte GPS", expanded=False):
-            _render_gps_map(ts_df)
-
+    # Tabs: core series, map & laps + dynamic module tabs (planner, race_pacing, hr_zones, speed_profile)
     render_slot_tabs(
         api,
-        base_tabs=[("📈 Séries & Carte", _render_overview_tab)],
+        base_tabs=[
+            (
+                "📈 Séries & Carte",
+                lambda: render_overview_tab(ts_df, activity_id, sport_norm, expected=has_timeseries_flag),
+            ),
+            ("🏁 Tours", lambda: render_laps_tab(api, activity_id)),
+        ],
         slot_name="activity.detail.tabs",
         context=ctx,
     )

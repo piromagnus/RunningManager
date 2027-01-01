@@ -86,7 +86,9 @@ class IntervalComparisonService:
             storage=self.storage,
             config=self.config,
         )
-        self.timeseries_service = self.timeseries_service or TimeseriesService(self.config)
+        self.timeseries_service = self.timeseries_service or TimeseriesService(
+            self.config, storage=self.storage
+        )
 
     def compare(self, activity_id: str, planned_session: Dict[str, object]) -> List[MatchedSegment]:
         steps_payload = self._steps_payload(planned_session.get("stepsJson"))
@@ -182,7 +184,7 @@ class IntervalComparisonService:
             return [0.0] * len(laps_df)
 
         working = ts_df[["timestamp", "elevationM"]].copy()
-        working["timestamp"] = pd.to_datetime(working["timestamp"], errors="coerce", utc=True)
+        working["timestamp"] = pd.to_datetime(working["timestamp"], errors="coerce", format="mixed", utc=True)
         working["elevationM"] = pd.to_numeric(working["elevationM"], errors="coerce")
         working = working.dropna(subset=["timestamp", "elevationM"]).sort_values("timestamp")
         if working.empty:
@@ -190,7 +192,7 @@ class IntervalComparisonService:
 
         descents: List[float] = []
         for _, lap_row in laps_df.iterrows():
-            start = pd.to_datetime(lap_row.get("startTime"), errors="coerce", utc=True)
+            start = pd.to_datetime(lap_row.get("startTime"), errors="coerce", format="mixed", utc=True)
             time_sec = safe_float_optional(lap_row.get("timeSec")) or 0.0
             if pd.isna(start) or time_sec <= 0:
                 descents.append(0.0)
@@ -633,7 +635,7 @@ class IntervalComparisonService:
 
     @staticmethod
     def _as_timestamp(value: object) -> Optional[pd.Timestamp]:
-        ts = pd.to_datetime(value, errors="coerce", utc=True)
+        ts = pd.to_datetime(value, errors="coerce", format="mixed", utc=True)
         return None if pd.isna(ts) else ts
 
     def _fuse_consecutive_actual_unmatched(

@@ -128,7 +128,7 @@ def _parse_fit(raw_bytes: bytes) -> pd.DataFrame:
                 pace_kmh = None
 
         dist_m = fields.get("distance")
-        ts_parsed = pd.to_datetime(ts, utc=True, errors="coerce") if ts is not None else pd.NaT
+        ts_parsed = pd.to_datetime(ts, utc=True, errors="coerce", format="mixed") if ts is not None else pd.NaT
         if pace_kmh is None and dist_m is not None and prev_dist_m is not None:
             if pd.notna(ts_parsed) and prev_ts is not None and pd.notna(prev_ts):
                 dt_sec = (ts_parsed - prev_ts).total_seconds()
@@ -274,7 +274,7 @@ def _derive_pace_from_distance(df: pd.DataFrame) -> pd.DataFrame:
     if "_distanceM" not in df.columns:
         return df
     out = df.copy()
-    ts = pd.to_datetime(out["timestamp"], utc=True, errors="coerce")
+    ts = pd.to_datetime(out["timestamp"], utc=True, errors="coerce", format="mixed")
     dist = pd.to_numeric(out["_distanceM"], errors="coerce")
     pace: list[Optional[float]] = [None]
     for i in range(1, len(out)):
@@ -294,7 +294,7 @@ def _derive_pace_from_latlon(df: pd.DataFrame) -> pd.DataFrame:
         return df
     out = df.copy()
     if "timestamp" in out.columns:
-        ts = pd.to_datetime(out["timestamp"], utc=True, errors="coerce")
+        ts = pd.to_datetime(out["timestamp"], utc=True, errors="coerce", format="mixed")
     else:
         return out
     lat = pd.to_numeric(out["lat"], errors="coerce")
@@ -343,7 +343,7 @@ def _normalize_timeseries(df: pd.DataFrame) -> pd.DataFrame:
             out[col] = None
     out = out[TIMESERIES_COLUMNS]
     if out["timestamp"].notna().any():
-        ts = pd.to_datetime(out["timestamp"], utc=True, errors="coerce")
+        ts = pd.to_datetime(out["timestamp"], utc=True, errors="coerce", format="mixed")
         out = out.assign(timestamp=ts)
         out = out[out["timestamp"].notna()].sort_values("timestamp").reset_index(drop=True)
         out["timestamp"] = out["timestamp"].map(

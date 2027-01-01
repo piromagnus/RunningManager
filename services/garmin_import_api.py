@@ -9,6 +9,7 @@ persistence (passwords are never stored), disconnect, and incremental sync.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -26,9 +27,11 @@ from core.ingestion.merge import merge_activity_row_updates
 from core.ingestion.metadata import ActivityMetadataService
 from persistence.csv_storage import CsvStorage
 from persistence.repositories import ActivitiesRepo
+from services.lap_metrics_service import LapMetricsService
 from services.metrics_service import MetricsComputationService
 from utils.config import Config, redact
 from utils.crypto import decrypt_text, encrypt_text, get_fernet
+from utils.helpers import write_json_atomic
 
 LOGGER = logging.getLogger(__name__)
 GARMIN_PROVIDER = "garmin"
@@ -241,8 +244,9 @@ class GarminImportService:
         has_desc_key = "description" in summary
         return not (has_name and has_dist and has_dur and has_desc_key)
 
-    def _build_timeseries_df(
-        self,
+    @classmethod
+    def build_timeseries_df(
+        cls,
         details: dict[str, Any],
         start_time: Any,
     ) -> pd.DataFrame:
@@ -252,7 +256,8 @@ class GarminImportService:
             return pd.DataFrame()
 
         metric_indexes = {
-            str(descriptor.get("key")): index
+            # Garmin states each column's position in metricsIndex; the list order is not guaranteed
+            str(descriptor.get("key")): int(descriptor.get("metricsIndex", index))
             for index, descriptor in enumerate(descriptors)
             if isinstance(descriptor, dict) and descriptor.get("key")
         }
@@ -260,7 +265,7 @@ class GarminImportService:
         if timestamp_index is None:
             return pd.DataFrame()
 
-        base_time = self._parse_datetime(start_time)
+        base_time = cls._parse_datetime(start_time)
         rows: list[dict[str, Any]] = []
         for sample in detail_metrics:
             if not isinstance(sample, dict) or not isinstance(sample.get("metrics"), list):
@@ -268,28 +273,110 @@ class GarminImportService:
             values = sample["metrics"]
             if timestamp_index >= len(values):
                 continue
-            timestamp = self._sample_datetime(values[timestamp_index], base_time)
+            timestamp = cls._sample_datetime(values[timestamp_index], base_time)
             if timestamp is None:
                 continue
 
-            speed = self._metric_value(values, metric_indexes, "directSpeed")
+            speed = cls._metric_value(values, metric_indexes, "directSpeed")
             rows.append(
                 {
                     "timestamp": timestamp.isoformat(),
-                    "hr": self._metric_value(values, metric_indexes, "directHeartRate"),
+                    "hr": cls._metric_value(values, metric_indexes, "directHeartRate"),
                     "paceKmh": speed * 3.6 if speed is not None else None,
-                    "elevationM": self._metric_value(values, metric_indexes, "directElevation"),
-                    "cadence": self._first_metric_value(
+                    "elevationM": cls._metric_value(values, metric_indexes, "directElevation"),
+                    "cadence": cls._first_metric_value(
                         values,
                         metric_indexes,
                         "directRunCadence",
                         "directCadence",
                     ),
-                    "lat": self._metric_value(values, metric_indexes, "directLatitude"),
-                    "lon": self._metric_value(values, metric_indexes, "directLongitude"),
+                    "lat": cls._metric_value(values, metric_indexes, "directLatitude"),
+                    "lon": cls._metric_value(values, metric_indexes, "directLongitude"),
                 }
             )
-        return pd.DataFrame(rows) if rows else pd.DataFrame()
+        if not rows:
+            return pd.DataFrame()
+        df = pd.DataFrame(rows)
+        # Without GPS or heart rate a column holds only None: keep it numeric, never an untyped column
+        numeric = [c for c in df.columns if c != "timestamp"]
+        df[numeric] = df[numeric].apply(pd.to_numeric, errors="coerce")
+        return df
+
+    @classmethod
+    def normalize_laps(cls, splits: Any) -> list[dict[str, Any]]:
+        """Map Garmin `lapDTOs` to the lap fields LapMetricsService reads (Strava naming)."""
+        raw_laps = splits.get("lapDTOs") if isinstance(splits, dict) else None
+        if not isinstance(raw_laps, list):
+            raise ValueError("Garmin returned invalid lap data")
+        laps: list[dict[str, Any]] = []
+        for position, lap in enumerate(raw_laps, start=1):
+            if not isinstance(lap, dict):
+                continue
+            started_at = cls._parse_datetime(lap.get("startTimeGMT"))
+            elapsed = cls._first_number(lap, "elapsedDuration", "duration")
+            laps.append(
+                {
+                    "lap_index": int(lap.get("lapIndex") or position),
+                    "start_date": started_at.isoformat() if started_at is not None else "",
+                    "distance": cls._first_number(lap, "distance"),
+                    "elapsed_time": elapsed,
+                    "moving_time": cls._first_number(lap, "movingDuration", "duration") or elapsed,
+                    "total_elevation_gain": cls._first_number(lap, "elevationGain"),
+                    "average_heartrate": cls._first_number(lap, "averageHR"),
+                    "max_heartrate": cls._first_number(lap, "maxHR"),
+                    "average_speed": cls._first_number(lap, "averageMovingSpeed", "averageSpeed"),
+                }
+            )
+        return laps
+
+    def _fetch_laps(self, client: GarminClient, activity_id: str) -> list[dict[str, Any]] | None:
+        """Return the activity's laps, or None when Garmin cannot provide them (retried at the next sync)."""
+        fetch = getattr(client, "get_activity_splits", None)
+        if fetch is None:
+            return None
+        try:
+            return self.normalize_laps(fetch(activity_id))
+        except Exception:
+            LOGGER.warning("Could not fetch laps of Garmin activity %s", activity_id, exc_info=True)
+            return None
+
+    def backfill_laps(
+        self,
+        athlete_id: str,
+        activity_ids: list[str] | None = None,
+        *,
+        client: GarminClient | None = None,
+        max_workers: int = DEFAULT_SYNC_WORKERS,
+    ) -> list[str]:
+        """Download and store the laps of Garmin activities imported without them."""
+        acts = self.activities.list(athleteId=athlete_id)
+        if acts.empty:
+            return []
+        garmin_ids = acts.loc[acts["source"].astype(str) == GARMIN_PROVIDER, "activityId"].astype(str)
+        wanted = set(garmin_ids) if activity_ids is None else set(garmin_ids) & {str(a) for a in activity_ids}
+        if hasattr(self.storage, "activity_dataset_ids"):
+            wanted -= self.storage.activity_dataset_ids("laps")
+        # An activity without laps keeps `"laps": []` in its raw file, so it is asked for only once
+        todo = [aid for aid in sorted(wanted) if "laps" not in (self._load_raw_activity(aid) or {"laps": []})]
+        if not todo:
+            return []
+        garmin = client or self._authenticated_client(None)
+        lap_service = LapMetricsService(self.storage, self.config)
+        stored: list[str] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(int(max_workers), len(todo)))) as pool:
+            for aid, laps in zip(todo, pool.map(lambda a: self._fetch_laps(garmin, a), todo), strict=True):
+                raw = self._load_raw_activity(aid)
+                if laps is None or raw is None:
+                    continue
+                raw["laps"] = laps
+                write_json_atomic(self._raw_activity_path(aid), raw)
+                if laps:
+                    lap_service.compute_and_store(athlete_id, raw)
+                    stored.append(aid)
+        return stored
+
+    def _raw_activity_path(self, activity_id: str) -> Path:
+        return self.config.data_dir / "raw" / GARMIN_PROVIDER / f"{activity_id}.json"
 
     def _persist_timeseries_batch(self, ts_by_id: dict[str, pd.DataFrame]) -> None:
         if not ts_by_id:
@@ -317,6 +404,15 @@ class GarminImportService:
         row_updates: dict[str, dict[str, Any]],
     ) -> None:
         """Persist all new rows and duplicate updates in one single table write."""
+        # The lock covers the read too: an edit made meanwhile in the UI must not be overwritten
+        with self.storage.exclusive() if hasattr(self.storage, "exclusive") else contextlib.nullcontext():
+            self._batch_persist_activities_locked(new_rows, row_updates)
+
+    def _batch_persist_activities_locked(
+        self,
+        new_rows: list[dict[str, Any]],
+        row_updates: dict[str, dict[str, Any]],
+    ) -> None:
         if not new_rows and not row_updates:
             return
         existing_df = self.activities.list()
@@ -432,6 +528,12 @@ class GarminImportService:
         dup_ts_jobs: list[tuple[str, str, Any]] = []  # (dup_id, garmin_aid, start_date)
         new_jobs: list[tuple[str, dict[str, Any]]] = []
         seen_new_ids: set[str] = set()
+        known_garmin_ids: list[str] = []
+        stored_ts_ids: set[str] | None = (
+            self.storage.activity_dataset_ids("timeseries")
+            if hasattr(self.storage, "activity_dataset_ids")
+            else None
+        )
 
         for summary in summaries:
             activity_id = self._activity_id(summary)
@@ -456,6 +558,15 @@ class GarminImportService:
                     state_map[activity_id] = new_state
                 if proposed:
                     remote_proposal_ids.append(activity_id)
+                known_garmin_ids.append(activity_id)
+                # Self-healing: download the series again when a known activity has lost it
+                if (
+                    stored_ts_ids is not None
+                    and activity_id not in stored_ts_ids
+                    and str(existing_row.get("hasTimeseries")).strip().lower() in {"true", "1", "1.0"}
+                ):
+                    LOGGER.warning("Timeseries of activity %s is missing; downloading it again", activity_id)
+                    dup_ts_jobs.append((activity_id, activity_id, summary_norm.get("start_date")))
                 continue
 
             summary_row = self._map_activity_row(
@@ -519,6 +630,9 @@ class GarminImportService:
             provider_details = client.get_activity_details(aid)
             if not isinstance(provider_details, dict):
                 raise RuntimeError(f"Garmin returned invalid timeseries data for {aid}")
+            laps = self._fetch_laps(client, aid)
+            if laps is not None:
+                merged_summary["laps"] = laps
             return aid, merged_summary, provider_details, skipped
 
         def _fetch_one_dup(item: tuple[str, str, Any]) -> tuple[str, dict[str, Any] | None, Any]:
@@ -580,8 +694,10 @@ class GarminImportService:
         for activity_id, _ in new_jobs:
             merged_summary, provider_details = fetched_new[activity_id]
             normalized = self._normalize_activity(merged_summary)
+            if "laps" in merged_summary:
+                normalized["laps"] = merged_summary["laps"]
             raw_path = self._save_raw_activity(activity_id, normalized, provider_details)
-            ts_df = self._build_timeseries_df(provider_details, normalized.get("start_date"))
+            ts_df = self.build_timeseries_df(provider_details, normalized.get("start_date"))
             has_timeseries = not ts_df.empty
             if has_timeseries:
                 ts_batch[activity_id] = ts_df
@@ -600,7 +716,7 @@ class GarminImportService:
             imported_ids.append(activity_id)
 
         for dup_id, (details, start_dt) in fetched_dup_details.items():
-            ts_df = self._build_timeseries_df(details, start_dt)
+            ts_df = self.build_timeseries_df(details, start_dt)
             if not ts_df.empty:
                 ts_batch[dup_id] = ts_df
                 dup_row_updates.setdefault(dup_id, {})["hasTimeseries"] = True
@@ -633,6 +749,15 @@ class GarminImportService:
                 except Exception:
                     LOGGER.warning("Parallel bulk cache rebuild failed; falling back to HR zones backfill")
                     metrics_svc._ensure_hr_zones(sorted(touched_ids))
+        # Activities imported before laps were supported, limited to the synced period
+        backfilled_laps: list[str] = []
+        if known_garmin_ids:
+            try:
+                backfilled_laps = self.backfill_laps(
+                    athlete_id, known_garmin_ids, client=client, max_workers=max_workers
+                )
+            except Exception:
+                LOGGER.exception("Lap backfill failed; activities were imported normally")
         timings_ms["metrics_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
         timings_ms["total_ms"] = round((time.perf_counter() - t_start) * 1000.0, 1)
         _report(1, 1, "done", "Synchronisation terminée")
@@ -646,6 +771,7 @@ class GarminImportService:
             "duplicates_skipped": len(duplicate_ids),
             "remote_proposals_count": len(unique_proposals),
             "timeseries_count": len(imported_with_timeseries),
+            "laps_backfilled": len(backfilled_laps),
             "invalid_date_count": invalid_date_count,
             "skipped_get_activity": skipped_get_activity,
             "workers_used": workers,
@@ -826,7 +952,7 @@ class GarminImportService:
         return set(activities_df["activityId"].dropna().astype(str))
 
     def _load_raw_activity(self, activity_id: str) -> dict[str, Any] | None:
-        path = self.config.data_dir / "raw" / GARMIN_PROVIDER / f"{activity_id}.json"
+        path = self._raw_activity_path(activity_id)
         if not path.exists():
             return None
         try:
@@ -841,76 +967,12 @@ class GarminImportService:
         normalized: dict[str, Any],
         provider_details: dict[str, Any],
     ) -> Path:
-        raw_dir = self.config.data_dir / "raw" / GARMIN_PROVIDER
-        raw_dir.mkdir(parents=True, exist_ok=True)
-        path = raw_dir / f"{activity_id}.json"
+        path = self._raw_activity_path(activity_id)
         payload = {
             **normalized,
             "garminActivityDetails": provider_details,
         }
-        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        return path
-
-    def _save_timeseries(
-        self,
-        activity_id: str,
-        details: dict[str, Any],
-        start_time: Any,
-    ) -> bool:
-        descriptors = details.get("metricDescriptors")
-        detail_metrics = details.get("activityDetailMetrics")
-        if not isinstance(descriptors, list) or not isinstance(detail_metrics, list):
-            return False
-
-        metric_indexes = {
-            str(descriptor.get("key")): index
-            for index, descriptor in enumerate(descriptors)
-            if isinstance(descriptor, dict) and descriptor.get("key")
-        }
-        timestamp_index = metric_indexes.get("directTimestamp")
-        if timestamp_index is None:
-            return False
-
-        base_time = self._parse_datetime(start_time)
-        rows: list[dict[str, Any]] = []
-        for sample in detail_metrics:
-            if not isinstance(sample, dict) or not isinstance(sample.get("metrics"), list):
-                continue
-            values = sample["metrics"]
-            if timestamp_index >= len(values):
-                continue
-            timestamp = self._sample_datetime(values[timestamp_index], base_time)
-            if timestamp is None:
-                continue
-
-            speed = self._metric_value(values, metric_indexes, "directSpeed")
-            rows.append(
-                {
-                    "timestamp": timestamp.isoformat(),
-                    "hr": self._metric_value(values, metric_indexes, "directHeartRate"),
-                    "paceKmh": speed * 3.6 if speed is not None else None,
-                    "elevationM": self._metric_value(values, metric_indexes, "directElevation"),
-                    "cadence": self._first_metric_value(
-                        values,
-                        metric_indexes,
-                        "directRunCadence",
-                        "directCadence",
-                    ),
-                    "lat": self._metric_value(values, metric_indexes, "directLatitude"),
-                    "lon": self._metric_value(values, metric_indexes, "directLongitude"),
-                }
-            )
-
-        if not rows:
-            return False
-        ts_df = pd.DataFrame(rows)
-        if hasattr(self.storage, "write_activity_dataset"):
-            self.storage.write_activity_dataset("timeseries", activity_id, ts_df)
-        else:
-            path = self.config.timeseries_dir / f"{activity_id}.csv"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            ts_df.to_csv(path, index=False)
-        return True
+        return write_json_atomic(path, payload)
 
     @staticmethod
     def _activity_id(activity: dict[str, Any]) -> str:

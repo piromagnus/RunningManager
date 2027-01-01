@@ -8,11 +8,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
+from services.activity_datasets import ActivityDatasets
 from services.speed_profile import (
     hr_speed_analysis,
     minetti,
@@ -53,11 +54,12 @@ class SpeedProfileResult:
 class SpeedProfileService:
     """Service for analyzing speed profiles and HR vs Speed relationships."""
 
-    def __init__(self, config: Optional[Config] = None):
+    def __init__(self, config: Optional[Config] = None, storage: Optional[Any] = None):
         self.profile_window_sizes = PROFILE_WINDOW_SIZES
 
         if config is not None:
             self.config = config
+            self.datasets = ActivityDatasets(config, storage)
             self.metrics_ts_dir = config.metrics_ts_dir
             self.metrics_ts_dir.mkdir(parents=True, exist_ok=True)
             self.speed_profile_dir = config.speed_profile_dir
@@ -275,16 +277,8 @@ class SpeedProfileService:
         """
         if n_clusters is None:
             n_clusters = self.config.n_cluster
-        path = self.config.timeseries_dir / f"{activity_id}.csv"
-        if not path.exists():
-            return None
-
-        try:
-            df = pd.read_csv(path)
-        except Exception:
-            return None
-
-        if df.empty or "hr" not in df.columns:
+        df = self.datasets.load("timeseries", activity_id)
+        if df is None or "hr" not in df.columns:
             return None
 
         # Preprocess - try GPS-based preprocessing first
@@ -515,12 +509,6 @@ class SpeedProfileService:
         pd.DataFrame: DataFrame with columns windowSec, maxSpeedKmh, maxSpeedEqKmh
         """
         return profile_computation.compute_max_speed_profiles(df, window_sizes)
-
-    def compute_speed_profile_cloud(
-        self, df: pd.DataFrame, window_sizes: List[int]
-    ) -> pd.DataFrame:
-        """Compute per-window max speeds with associated HR values."""
-        return profile_computation.compute_speed_profile_cloud(df, window_sizes)
 
     def compute_speed_profile_cloud(
         self, df: pd.DataFrame, window_sizes: List[int]

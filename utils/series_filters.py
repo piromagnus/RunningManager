@@ -47,7 +47,7 @@ def filter_series_outliers(
     else:
         reference = result[reference_col]
         if is_datetime64_any_dtype(reference) or reference.dtype == "object":
-            ref_dt = pd.to_datetime(reference, errors="coerce", utc=True)
+            ref_dt = pd.to_datetime(reference, errors="coerce", format="mixed", utc=True)
             if isinstance(window, (pd.Timedelta, str)):
                 window_span = float(pd.to_timedelta(window).total_seconds())
             else:

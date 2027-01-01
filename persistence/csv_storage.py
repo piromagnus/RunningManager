@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
 import pandas as pd
-from pandas.errors import EmptyDataError
 import portalocker
+from pandas.errors import EmptyDataError
 
 
 @dataclass

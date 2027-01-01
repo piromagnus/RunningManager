@@ -74,7 +74,7 @@ def build_elevation_option(
 
     df = ts_df.copy()
     if "timestamp" in df.columns:
-        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)
+        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", format="mixed", utc=True)
         df = df.sort_values("timestamp", na_position="last").reset_index(drop=True)
 
     dist_km = compute_cumulative_distance_km(df)

@@ -6,6 +6,7 @@ Slot renderers and EventBus hook for the pluggable Speed Profile module.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict
 
 import pandas as pd
@@ -18,6 +19,9 @@ from core.time import parse_timestamps_series
 from core.ui.echarts import render_echarts, scatter_chart_option
 from modules.speed_profile.charts import build_hr_vs_speed_option, build_speed_profile_curve_option
 from services.speed_profile_service import SpeedProfileService
+from utils.coercion import safe_float
+
+LOGGER = logging.getLogger(__name__)
 
 
 def render_activity_speed_profile_tab(api: Any, ctx: Dict[str, Any]) -> None:
@@ -102,8 +106,8 @@ def render_dashboard_speed_profile_tab(api: Any, ctx: Dict[str, Any]) -> None:
     if not ath_df.empty and "athleteId" in ath_df.columns:
         row = ath_df[ath_df["athleteId"].astype(str) == str(athlete_id)]
         if not row.empty:
-            hr_rest = float(pd.to_numeric(row.iloc[0].get("hrRest"), errors="coerce") or 55.0)
-            hr_max = float(pd.to_numeric(row.iloc[0].get("hrMax"), errors="coerce") or 195.0)
+            hr_rest = safe_float(row.iloc[0].get("hrRest"), 55.0) or 55.0
+            hr_max = safe_float(row.iloc[0].get("hrMax"), 195.0) or 195.0
     with_hrr = add_hr_reserve(acts, hr_rest=hr_rest, hr_max=hr_max)
     with_hrr["durationMin"] = pd.to_numeric(with_hrr.get("movingSec"), errors="coerce") / 60.0
     if "hrReserveRatio" in with_hrr.columns and with_hrr["hrReserveRatio"].notna().any():
@@ -131,8 +135,8 @@ def on_metrics_recomputed(api: Any, event: DomainEvent) -> None:
     if not isinstance(event, MetricsRecomputed) or not event.activity_ids:
         return
     try:
-        svc = SpeedProfileService(config=api.config)
+        svc = SpeedProfileService(config=api.config, storage=api.store)
         for aid in event.activity_ids:
             svc.compute_and_store_speed_profile(aid)
     except Exception:
-        pass
+        LOGGER.exception("Could not refresh speed profiles after a metrics recompute")

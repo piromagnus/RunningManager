@@ -127,22 +127,22 @@ class ActivityComparison:
 
                 if not valid_gps_df.empty:
                     start_distances = valid_gps_df.apply(
-                        lambda row: haversine(
-                            (float(planned_start_lat), float(planned_start_lon)),
+                        lambda row, lat=float(planned_start_lat), lon=float(planned_start_lon): haversine(
+                            (lat, lon),
                             (float(row["lat"]), float(row["lon"])),
                         ),
                         axis=1,
                     )
                     end_distances = valid_gps_df.apply(
-                        lambda row: haversine(
-                            (float(planned_end_lat), float(planned_end_lon)),
+                        lambda row, lat=float(planned_end_lat), lon=float(planned_end_lon): haversine(
+                            (lat, lon),
                             (float(row["lat"]), float(row["lon"])),
                         ),
                         axis=1,
                     )
 
-                    actual_start_idx = valid_gps_df.index[start_distances.idxmin()]
-                    actual_end_idx = valid_gps_df.index[end_distances.idxmin()]
+                    actual_start_idx = start_distances.idxmin()
+                    actual_end_idx = end_distances.idxmin()
 
                     if actual_end_idx <= actual_start_idx:
                         actual_start_idx = None

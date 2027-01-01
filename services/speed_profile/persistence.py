@@ -135,8 +135,6 @@ def save_metrics_ts(
     service: "SpeedProfileService", activity_id: str, result: "SpeedProfileResult"
 ) -> Path:
     """Save processed metrics to metrics_ts folder."""
-    path = service.metrics_ts_dir / f"{activity_id}.csv"
-
     min_len = len(result.hr_smooth)
     if result.speed_smooth is not None:
         min_len = min(min_len, len(result.speed_smooth))
@@ -152,25 +150,15 @@ def save_metrics_ts(
     if result.clusters is not None and len(result.clusters) >= min_len:
         data["cluster"] = result.clusters[:min_len]
 
-    df_save = pd.DataFrame(data)
-    df_save.to_csv(path, index=False)
-    return path
+    return service.datasets.save("metrics_ts", activity_id, pd.DataFrame(data))
 
 
 def compute_and_save_elevation_metrics(
     service: "SpeedProfileService", activity_id: str
 ) -> Optional[Path]:
     """Compute and save elevation-related metrics to metrics_ts for caching."""
-    timeseries_path = service.config.timeseries_dir / f"{activity_id}.csv"
-    if not timeseries_path.exists():
-        return None
-
-    try:
-        df = pd.read_csv(timeseries_path)
-    except Exception:
-        return None
-
-    if df.empty:
+    df = service.datasets.load("timeseries", activity_id)
+    if df is None:
         return None
 
     if "lat" not in df.columns or "lon" not in df.columns:
@@ -222,9 +210,7 @@ def compute_and_save_elevation_metrics(
                 else:
                     df_save[col] = existing_df[col].values[: len(df_save)]
 
-    path = service.metrics_ts_dir / f"{activity_id}.csv"
-    df_save.to_csv(path, index=False)
-    return path
+    return service.datasets.save("metrics_ts", activity_id, df_save)
 
 
 def compute_all_metrics_ts(
@@ -232,18 +218,8 @@ def compute_all_metrics_ts(
 ) -> Optional[Path]:
     """Compute and save all metrics_ts data: HR analysis + elevation metrics."""
     result = service.process_timeseries(activity_id, strategy="cluster")
-    if result is not None:
-        save_metrics_ts(service, activity_id, result)
-
-    path = compute_and_save_elevation_metrics(service, activity_id)
-
-    if path is not None:
-        return path
-
-    if result is not None:
-        return service.metrics_ts_dir / f"{activity_id}.csv"
-
-    return None
+    hr_path = save_metrics_ts(service, activity_id, result) if result is not None else None
+    return compute_and_save_elevation_metrics(service, activity_id) or hr_path
 
 
 def load_elevation_metrics(service: "SpeedProfileService", activity_id: str) -> Optional[pd.DataFrame]:
@@ -275,34 +251,20 @@ def get_or_compute_elevation_metrics(
 
 
 def load_metrics_ts(service: "SpeedProfileService", activity_id: str) -> Optional[pd.DataFrame]:
-    """Load processed metrics from metrics_ts folder."""
-    path = service.metrics_ts_dir / f"{activity_id}.csv"
-    if not path.exists():
-        return None
-    try:
-        return pd.read_csv(path)
-    except Exception:
-        return None
+    """Load processed metrics from the metrics_ts dataset."""
+    return service.datasets.load("metrics_ts", activity_id)
 
 
 def save_speed_profile(
     service: "SpeedProfileService", activity_id: str, profile_df: pd.DataFrame
 ) -> Path:
-    """Save computed speed profile data to CSV."""
-    path = service.speed_profile_dir / f"{activity_id}.csv"
-    profile_df.to_csv(path, index=False)
-    return path
+    """Save computed speed profile data."""
+    return service.datasets.save("speed_profil", activity_id, profile_df)
 
 
 def load_speed_profile(service: "SpeedProfileService", activity_id: str) -> Optional[pd.DataFrame]:
-    """Load speed profile data from CSV."""
-    path = service.speed_profile_dir / f"{activity_id}.csv"
-    if not path.exists():
-        return None
-    try:
-        return pd.read_csv(path)
-    except Exception:
-        return None
+    """Load speed profile data."""
+    return service.datasets.load("speed_profil", activity_id)
 
 
 def compute_and_store_speed_profile(
@@ -312,20 +274,13 @@ def compute_and_store_speed_profile(
     if window_sizes is None:
         window_sizes = service.profile_window_sizes
 
-    path = service.speed_profile_dir / f"{activity_id}.csv"
-    if path.exists():
-        return path
+    if service.datasets.exists("speed_profil", activity_id):
+        if service.datasets.uses_store:
+            return service.datasets.storage.parquet_path("speed_profil")
+        return service.datasets.csv_path("speed_profil", activity_id)
 
-    timeseries_path = service.config.timeseries_dir / f"{activity_id}.csv"
-    if not timeseries_path.exists():
-        return None
-
-    try:
-        df = pd.read_csv(timeseries_path)
-    except Exception:
-        return None
-
-    if df.empty:
+    df = service.datasets.load("timeseries", activity_id)
+    if df is None:
         return None
 
     df_processed = preprocessing.preprocess_timeseries(df)

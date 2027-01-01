@@ -539,7 +539,7 @@ def compute_cumulative_distance_km(ts_df: pd.DataFrame) -> np.ndarray:
         dist = pd.to_numeric(ts_df["cumulated_distance"], errors="coerce").ffill().fillna(0.0).to_numpy(dtype=float)
         return np.maximum.accumulate(np.clip(dist, 0.0, None))
     if "timestamp" in ts_df.columns:
-        ts = pd.to_datetime(ts_df["timestamp"], errors="coerce", utc=True)
+        ts = pd.to_datetime(ts_df["timestamp"], errors="coerce", format="mixed", utc=True)
         dt_sec = ts.diff().dt.total_seconds().to_numpy(dtype=float)
         dt_sec = np.where(np.isfinite(dt_sec), np.clip(dt_sec, 0.0, 300.0), 0.0)
         pos = dt_sec[dt_sec > 0]
@@ -739,7 +739,7 @@ def segment_climbs_and_descents(
     df = ts_df.copy()
     # --- Timestamps & dt ---
     if "timestamp" in df.columns:
-        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)
+        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", format="mixed", utc=True)
         df = df.sort_values("timestamp", na_position="last").reset_index(drop=True)
         dt_sec = df["timestamp"].diff().dt.total_seconds().to_numpy(dtype=float)
         dt_sec = np.where(np.isfinite(dt_sec), dt_sec, 0.0)

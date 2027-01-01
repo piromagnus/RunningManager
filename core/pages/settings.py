@@ -13,6 +13,7 @@ from typing import Any, Dict
 import streamlit as st
 
 from core.metrics import MetricsEngine
+from core.pages.integrity_view import render_integrity_block
 from core.pages.telemetry_view import render_telemetry_tab
 from core.sports import (
     CANONICAL_SPORT_ORDER,
@@ -22,6 +23,7 @@ from core.sports import (
     sort_sport_codes,
     sport_label,
 )
+from core.storage.duckdb_store import PARQUET_DATASETS
 from core.ui.components import render_slot_sections, select_athlete
 from persistence.repositories import SettingsRepo
 from utils.coercion import coerce_float, coerce_int
@@ -194,7 +196,7 @@ def _render_coach_and_data_tab(api: Any, athlete_id: str | None) -> None:
         st.success("Toutes les métriques ont été recalculées.")
     if b3.button("Compacter Parquet ZSTD", width="stretch"):
         with api.telemetry.measure("settings.compact_parquet", "compact", module_id="core"):
-            for ds in ("timeseries", "metrics_ts", "laps", "hr_zones", "speed_profil"):
+            for ds in PARQUET_DATASETS.values():
                 api.store.compact_dataset_to_parquet(ds)
         st.success("Datasets Parquet compactés.")
     if b4.button("Exporter CSV portable", width="stretch"):
@@ -203,6 +205,7 @@ def _render_coach_and_data_tab(api: Any, athlete_id: str | None) -> None:
             res = api.store.export_to_csv(export_dir, include_timeseries=False)
             meta["tables"] = int(res.get("tables_exported", 0))
         st.success(f"{res['tables_exported']} tables exportées vers `{export_dir}` (sans secrets).")
+    render_integrity_block(api)
 
 
 def render_settings_page(api: Any) -> None:

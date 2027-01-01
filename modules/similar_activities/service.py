@@ -600,7 +600,7 @@ class SimilarActivitiesService:
             enriched = self.progression_for(athlete_id, members, include_decoupling=False)
             if enriched.empty:
                 continue
-            enriched["_date"] = pd.to_datetime(enriched.get("startTime"), errors="coerce", utc=True)
+            enriched["_date"] = pd.to_datetime(enriched.get("startTime"), errors="coerce", format="mixed", utc=True)
             enriched = enriched.sort_values("_date")
             dates = enriched["_date"].dropna()
             ef = pd.to_numeric(enriched.get("efGap"), errors="coerce")

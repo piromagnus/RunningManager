@@ -29,7 +29,7 @@ def _telemetry() -> Optional[Any]:
 def _base_tab_meta(slot_name: str, title: str) -> Tuple[str, str]:
     """Return (slug, module_id) for host base tabs in render_slot_tabs."""
     if slot_name == "activity.detail.tabs":
-        return "overview", "activities"
+        return ("laps" if "Tours" in title else "overview"), "activities"
     if slot_name == "dashboard.tabs":
         return "load", "dashboard"
     host = slot_name.split(".", 1)[0]

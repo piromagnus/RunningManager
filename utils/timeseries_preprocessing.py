@@ -49,7 +49,7 @@ def cumulated_distance(df: pd.DataFrame, distance_col: str = "distance") -> pd.D
 def time_from_timestamp(df: pd.DataFrame, timestamp_col: str = "timestamp") -> pd.DataFrame:
     """Convert timestamp column to datetime and add a time-only column."""
     df = df.copy()
-    df[timestamp_col] = pd.to_datetime(df[timestamp_col])
+    df[timestamp_col] = pd.to_datetime(df[timestamp_col], format="mixed", utc=True)
     df["time"] = df[timestamp_col].dt.time
     return df
 
@@ -84,7 +84,7 @@ def activity_duration_seconds(df: pd.DataFrame) -> float:
                 return duration
 
     if "timestamp" in df.columns:
-        timestamps = pd.to_datetime(df["timestamp"], errors="coerce")
+        timestamps = pd.to_datetime(df["timestamp"], errors="coerce", format="mixed")
         if timestamps.notna().any():
             duration = float((timestamps.max() - timestamps.min()).total_seconds())
             if duration > 0:

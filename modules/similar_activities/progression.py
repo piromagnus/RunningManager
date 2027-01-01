@@ -249,7 +249,7 @@ def compute_activity_aerobic_decoupling(
         # ~600-sample grid is statistically equivalent and keeps queries fast.
         stride = int(math.ceil(len(df) / 600.0))
         df = df.iloc[::stride].reset_index(drop=True)
-    ts = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)
+    ts = pd.to_datetime(df["timestamp"], errors="coerce", format="mixed", utc=True)
     if ts.notna().sum() < 2:
         return None
     t_sec = (ts - ts.min()).dt.total_seconds().to_numpy(dtype=np.float64)
@@ -477,7 +477,7 @@ def compute_longitudinal_trend(
     if date_col is None:
         return result
     # Numpy-only prep (no DataFrame copies) keeps trend scans sub-ms.
-    dates = pd.to_datetime(matched_df[date_col], errors="coerce", utc=True)
+    dates = pd.to_datetime(matched_df[date_col], errors="coerce", format="mixed", utc=True)
     metrics = pd.to_numeric(matched_df[metric_col], errors="coerce")
     mask = (dates.notna() & metrics.notna()).to_numpy()
     if not mask.any():

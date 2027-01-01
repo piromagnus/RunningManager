@@ -29,6 +29,7 @@ from persistence.repositories import ActivitiesRepo
 from services.garmin_import_api import GARMIN_PROVIDER, GarminImportService
 from services.metrics_service import MetricsComputationService
 from utils.config import Config
+from utils.helpers import write_json_atomic
 from utils.strava_merge import merge_activity_row_updates, merge_fill_empty
 from utils.strava_track_parser import TIMESERIES_COLUMNS, parse_strava_track_file
 
@@ -640,7 +641,7 @@ class GarminArchiveService:
             return {}
 
         meta: Dict[str, Any] = {}
-        timestamps = pd.to_datetime(ts_df.get("timestamp"), utc=True, errors="coerce").dropna()
+        timestamps = pd.to_datetime(ts_df.get("timestamp"), utc=True, errors="coerce", format="mixed").dropna()
         if not timestamps.empty:
             meta["start_date"] = timestamps.iloc[0].to_pydatetime().isoformat()
             if len(timestamps) >= 2:
@@ -707,9 +708,7 @@ class GarminArchiveService:
             changed = merged != existing
 
         if changed or not path.exists():
-            path.write_text(
-                json.dumps(merged, ensure_ascii=False), encoding="utf-8"
-            )
+            write_json_atomic(path, merged)
         return merged, path, changed
 
     def _timeseries_exists(self, activity_id: str) -> bool:

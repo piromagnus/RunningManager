@@ -20,6 +20,7 @@ import logging
 import os
 import threading
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence
 
@@ -47,6 +48,7 @@ TABLE_FILE_MAP: Dict[str, str] = {
     "race-pacing-link.csv": "race_pacing_link",
     "activity_metadata_state.csv": "activity_metadata_state",
     "climb_exclusions.csv": "climb_exclusions",
+    "garmin_personal_daily.csv": "garmin_personal_daily",
 }
 
 REVERSE_TABLE_FILE_MAP: Dict[str, str] = {v: k for k, v in TABLE_FILE_MAP.items()}
@@ -64,6 +66,29 @@ PARQUET_DATASETS: Dict[str, str] = {
 
 # Tables excluded from portable CSV exports (contain secrets)
 SECRET_TABLES = frozenset({"tokens"})
+
+
+# DuckDB column types that can be promoted to one another without losing information
+_NUMERIC_TYPES = frozenset(
+    {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT"}
+    | {"FLOAT", "DOUBLE"}
+)
+# Type DuckDB gives to an all-None column: nothing can be inserted into it afterwards
+_NULL_TYPE = '"NULL"'
+
+
+class DatasetIntegrityError(RuntimeError):
+    """Raised when a Parquet rewrite would lose activities or rows. The previous file is kept."""
+
+
+@dataclass(frozen=True)
+class _MergeSource:
+    """One input of a Parquet merge: a FROM relation and the expression giving its row order."""
+
+    relation: str
+    row_order: str
+    params: List[Any] = field(default_factory=list)
+    helper_column: Optional[str] = None  # bookkeeping column to leave out of the output
 
 
 def _normalize_relative(relative: str | Path) -> str:
@@ -89,6 +114,9 @@ class DuckDBStore:
         self._lock = threading.RLock()
         self._conn = duckdb.connect(str(self.db_path))
         self._conn.execute("SET threads = 4")
+        # startTimeUtc holds the local wall clock tagged as UTC. Any other session time zone shifts it,
+        # so an activity started at 23:51 would be shown on the next day.
+        self._conn.execute("SET GLOBAL TimeZone = 'UTC'")
         self._table_cache: Optional[set[str]] = None
         self._columns_cache: Dict[str, set[str]] = {}
         self._init_meta_tables()
@@ -109,6 +137,12 @@ class DuckDBStore:
                 yield cur
             finally:
                 cur.close()
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """Hold the store lock across a read-modify-write so concurrent sessions cannot lose updates."""
+        with self._lock:
+            yield
 
     def _init_meta_tables(self) -> None:
         with self._cursor() as cur:
@@ -411,6 +445,10 @@ class DuckDBStore:
             self.bump_version(safe)
 
     def upsert_table(self, table: str, key_cols: List[str], row: Dict[str, Any]) -> None:
+        with self.exclusive():
+            self._upsert_table_locked(table, key_cols, row)
+
+    def _upsert_table_locked(self, table: str, key_cols: List[str], row: Dict[str, Any]) -> None:
         df = self.read_table(table)
         if df.empty:
             self.write_table(table, pd.DataFrame([row]))
@@ -519,10 +557,13 @@ class DuckDBStore:
         if not ids:
             return pd.DataFrame()
 
-        col_expr = "*"
-        if columns:
-            needed = list(dict.fromkeys(["activityId", *columns]))
-            col_expr = ", ".join(f'"{c}"' for c in needed)
+        needed = list(dict.fromkeys(["activityId", *columns])) if columns else None
+
+        def _select_list(available: Iterable[str]) -> str:
+            if needed is None:
+                return "*"
+            present = set(available)
+            return ", ".join(f'"{c}"' if c in present else f'NULL AS "{c}"' for c in needed)
 
         delta_tbl = self._delta_table_name(dataset)
         pq_file = self.parquet_path(dataset)
@@ -533,7 +574,8 @@ class DuckDBStore:
             if self.table_exists(delta_tbl):
                 delta_df = (
                     cur.sql(
-                        f'SELECT {col_expr} FROM "{delta_tbl}" WHERE activityId IN (SELECT unnest(?))',
+                        f'SELECT {_select_list(self._relation_types(cur, chr(34) + delta_tbl + chr(34)))} '
+                        f'FROM "{delta_tbl}" WHERE activityId IN (SELECT unnest(?))',
                         params=[ids],
                     )
                     .to_arrow_table()
@@ -545,9 +587,11 @@ class DuckDBStore:
 
             remaining = [aid for aid in ids if aid not in covered_ids]
             if remaining and pq_file.exists():
+                pq_columns = self._relation_types(cur, "read_parquet(?)", [str(pq_file)])
                 pq_df = (
                     cur.sql(
-                        f"SELECT {col_expr} FROM read_parquet(?) WHERE activityId IN (SELECT unnest(?))",
+                        f"SELECT {_select_list(pq_columns)} FROM read_parquet(?) "
+                        "WHERE activityId IN (SELECT unnest(?))",
                         params=[str(pq_file), remaining],
                     )
                     .to_arrow_table()
@@ -560,37 +604,115 @@ class DuckDBStore:
             return pd.DataFrame()
         return frames[0] if len(frames) == 1 else pd.concat(frames, ignore_index=True)
 
+    @staticmethod
+    def _relation_types(
+        cur: duckdb.DuckDBPyConnection, relation: str, params: Sequence[Any] = ()
+    ) -> Dict[str, str]:
+        """Return {column: DuckDB type} for a table, a registered frame or a read_parquet() call."""
+        rows = cur.execute(f"DESCRIBE SELECT * FROM {relation}", list(params)).fetchall()
+        return {str(r[0]): str(r[1]) for r in rows}
+
     def write_activity_dataset(self, dataset: str, activity_id: str, df: pd.DataFrame) -> None:
-        """Write/replace one activity's rows into the fast DuckDB delta table."""
+        """Write/replace one activity's rows into the fast DuckDB delta table.
+
+        An empty `df` removes the activity from the dataset, older Parquet rows included.
+        """
         aid = str(activity_id)
+        if not aid.strip():
+            raise ValueError("activity_id must not be empty")
+        if df.empty:
+            self.delete_activities(dataset, [aid])
+            return
         delta_tbl = self._delta_table_name(dataset)
-        clean = self._prepare_df_for_duckdb(df)
+        pq_file = self.parquet_path(dataset)
+        clean = self._prepare_df_for_duckdb(df).drop(columns=["activityId"], errors="ignore")
         clean.insert(0, "activityId", aid)
 
         with self._cursor() as cur:
             cur.register("_tmp_act_ds", clean)
             try:
-                if not self.table_exists(delta_tbl):
-                    cur.execute(f'CREATE TABLE "{delta_tbl}" AS SELECT * FROM _tmp_act_ds')
-                else:
-                    cur.execute(f'DELETE FROM "{delta_tbl}" WHERE activityId = ?', [aid])
-                    # Add any new columns dynamically
-                    existing_cols = {
-                        r[0]
-                        for r in cur.execute(
-                            "SELECT column_name FROM information_schema.columns WHERE table_name = ?",
-                            [delta_tbl],
-                        ).fetchall()
-                    }
-                    for col in clean.columns:
-                        if col not in existing_cols:
-                            cur.execute(f'ALTER TABLE "{delta_tbl}" ADD COLUMN "{col}" VARCHAR')
-                    cols_sql = ", ".join(f'"{c}"' for c in clean.columns)
-                    cur.execute(f'INSERT INTO "{delta_tbl}" ({cols_sql}) SELECT {cols_sql} FROM _tmp_act_ds')
+                incoming = self._relation_types(cur, "_tmp_act_ds")
+                existing = self._relation_types(cur, f'"{delta_tbl}"') if self.table_exists(delta_tbl) else {}
+                if _NULL_TYPE in incoming.values():
+                    stored = (
+                        self._relation_types(cur, "read_parquet(?)", [str(pq_file)]) if pq_file.exists() else {}
+                    )
+                    for col, col_type in incoming.items():
+                        if col_type == _NULL_TYPE:
+                            known = {existing.get(col), stored.get(col)} - {None, _NULL_TYPE}
+                            incoming[col] = str(sorted(known, key=str)[0]) if known else "DOUBLE"
+                select_sql = ", ".join(f'CAST("{c}" AS {t}) AS "{c}"' for c, t in incoming.items())
+                schema_changes = any(
+                    col not in existing
+                    or existing[col] == _NULL_TYPE
+                    or (existing[col] != col_type and {existing[col], col_type} <= _NUMERIC_TYPES)
+                    for col, col_type in incoming.items()
+                )
+
+                # One transaction: a failing INSERT must not leave the activity deleted
+                cur.execute("BEGIN TRANSACTION")
+                try:
+                    if not existing:
+                        cur.execute(f'CREATE TABLE "{delta_tbl}" AS SELECT {select_sql} FROM _tmp_act_ds')
+                    elif schema_changes:
+                        # UNION promotes BIGINT + DOUBLE to DOUBLE, where INSERT would round 135.5 to 136
+                        cur.execute(
+                            f"""
+                            CREATE OR REPLACE TABLE "{delta_tbl}" AS
+                            SELECT * FROM "{delta_tbl}" WHERE activityId <> ?
+                            UNION ALL BY NAME
+                            SELECT {select_sql} FROM _tmp_act_ds
+                            """,
+                            [aid],
+                        )
+                    else:
+                        cur.execute(f'DELETE FROM "{delta_tbl}" WHERE activityId = ?', [aid])
+                        cols_sql = ", ".join(f'"{c}"' for c in incoming)
+                        cur.execute(f'INSERT INTO "{delta_tbl}" ({cols_sql}) SELECT {select_sql} FROM _tmp_act_ds')
+                    cur.execute("COMMIT")
+                except Exception:
+                    cur.execute("ROLLBACK")
+                    raise
             finally:
                 cur.unregister("_tmp_act_ds")
             self._invalidate_schema_cache()
             self.bump_version(dataset)
+
+    def delete_activities(self, dataset: str, activity_ids: Sequence[str]) -> None:
+        """Remove activities from the delta table and, when present, from the Parquet file."""
+        ids = [str(a) for a in activity_ids]
+        stored = self.activity_dataset_ids(dataset) & set(ids)
+        if not stored:
+            return
+        delta_tbl = self._delta_table_name(dataset)
+        pq_file = self.parquet_path(dataset)
+        with self._cursor() as cur:
+            if self.table_exists(delta_tbl):
+                cur.execute(f'DELETE FROM "{delta_tbl}" WHERE list_contains(?, activityId)', [ids])
+            if pq_file.exists():
+                hit = cur.execute(
+                    "SELECT count(*) FROM read_parquet(?) WHERE list_contains(?, activityId)", [str(pq_file), ids]
+                ).fetchone()
+                if hit and hit[0] > 0:
+                    self._merge_into_parquet(cur, dataset, [], drop_ids=ids)
+            self.bump_version(dataset)
+
+    def activity_dataset_ids(self, dataset: str) -> set[str]:
+        """Return every activity ID that has rows in the delta table or in the Parquet file."""
+        delta_tbl = self._delta_table_name(dataset)
+        pq_file = self.parquet_path(dataset)
+        ids: set[str] = set()
+        with self._cursor() as cur:
+            if self.table_exists(delta_tbl):
+                ids.update(str(r[0]) for r in cur.execute(f'SELECT DISTINCT activityId FROM "{delta_tbl}"').fetchall())
+            if pq_file.exists():
+                ids.update(
+                    str(r[0])
+                    for r in cur.execute(
+                        "SELECT DISTINCT activityId FROM read_parquet(?)", [str(pq_file)]
+                    ).fetchall()
+                )
+        return ids
 
     def activity_dataset_exists(self, dataset: str, activity_id: str) -> bool:
         aid = str(activity_id)
@@ -610,47 +732,128 @@ class DuckDBStore:
                     return True
         return (self.base_dir / dataset / f"{aid}.csv").exists()
 
-    def compact_dataset_to_parquet(self, dataset: str) -> Optional[Path]:
-        """Merge DuckDB delta table into the sorted ZSTD Parquet file atomically."""
+    def _merge_into_parquet(
+        self,
+        cur: duckdb.DuckDBPyConnection,
+        dataset: str,
+        incoming: Sequence[_MergeSource],
+        *,
+        replace_all: bool = False,
+        drop_ids: Sequence[str] = (),
+    ) -> Path:
+        """Only code path that rewrites a dataset's Parquet file (call it while holding `_cursor`).
+
+        Merges the current Parquet file, the pending delta table and `incoming`. When an activity is in
+        several sources, the last one wins. Guarantees:
+        - pending delta rows are written to Parquet before the delta table is dropped;
+        - rows keep their order inside each activity (a sort on activityId alone is not stable);
+        - activity and row counts are checked before the previous file is replaced.
+        """
         delta_tbl = self._delta_table_name(dataset)
         pq_file = self.parquet_path(dataset)
-        tmp_pq = self.parquet_dir / f".{dataset}.tmp.parquet"
+        tmp_pq = self.parquet_dir / f".{dataset}.merge.tmp.parquet"
+        has_delta = self.table_exists(delta_tbl)
 
-        with self._cursor() as cur:
-            has_delta = self.table_exists(delta_tbl)
-            has_pq = pq_file.exists()
-            if not has_delta:
-                return pq_file if has_pq else None
-
-            if has_pq:
-                cur.execute(
-                    f"""
-                    COPY (
-                        SELECT * FROM (
-                            SELECT * FROM read_parquet(?)
-                            WHERE activityId NOT IN (SELECT DISTINCT activityId FROM "{delta_tbl}")
-                            UNION ALL BY NAME
-                            SELECT * FROM "{delta_tbl}"
-                        )
-                        ORDER BY activityId
-                    ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 16384)
-                    """,
-                    [str(pq_file), str(tmp_pq)],
+        sources: List[_MergeSource] = []
+        if not replace_all:
+            if pq_file.exists():
+                sources.append(
+                    _MergeSource(
+                        "read_parquet(?, file_row_number=true)",
+                        "file_row_number",
+                        [str(pq_file)],
+                        helper_column="file_row_number",
+                    )
                 )
-            else:
-                cur.execute(
-                    f"""
-                    COPY (
-                        SELECT * FROM "{delta_tbl}" ORDER BY activityId
-                    ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 16384)
-                    """,
-                    [str(tmp_pq)],
+            if has_delta:
+                sources.append(_MergeSource(f'"{delta_tbl}"', "rowid"))
+        sources.extend(incoming)
+        if not sources:
+            return pq_file
+
+        cur.execute("CREATE OR REPLACE TEMP TABLE _merge_owner (activityId VARCHAR, src INTEGER, n BIGINT)")
+        for idx, src in enumerate(sources):
+            cur.execute(
+                f"""
+                INSERT INTO _merge_owner
+                SELECT CAST(activityId AS VARCHAR), {idx}, count(*) FROM {src.relation} GROUP BY 1
+                """,
+                src.params,
+            )
+        null_ids = cur.execute("SELECT count(*) FROM _merge_owner WHERE activityId IS NULL").fetchone()
+        if null_ids and null_ids[0]:
+            raise ValueError(f"Dataset '{dataset}' contains rows without an activityId")
+        cur.execute(
+            """
+            DELETE FROM _merge_owner AS o
+            WHERE activityId IN (SELECT unnest(?))
+               OR EXISTS (SELECT 1 FROM _merge_owner AS w WHERE w.activityId = o.activityId AND w.src > o.src)
+            """,
+            [[str(x) for x in drop_ids]],
+        )
+        expected = cur.execute("SELECT count(*), coalesce(sum(n), 0) FROM _merge_owner").fetchone()
+
+        selects: List[str] = []
+        params: List[Any] = []
+        for idx, src in enumerate(sources):
+            exclude = ["activityId", *([src.helper_column] if src.helper_column else [])]
+            selects.append(
+                f"""
+                SELECT CAST(activityId AS VARCHAR) AS activityId, * EXCLUDE ({", ".join(exclude)}),
+                       {src.row_order} AS _merge_row
+                FROM {src.relation}
+                WHERE CAST(activityId AS VARCHAR) IN (SELECT activityId FROM _merge_owner WHERE src = {idx})
+                """
+            )
+            params.extend(src.params)
+        try:
+            cur.execute(
+                f"""
+                COPY (
+                    SELECT * EXCLUDE (_merge_row) FROM ({" UNION ALL BY NAME ".join(selects)})
+                    ORDER BY activityId, _merge_row
+                ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 16384)
+                """,
+                [*params, str(tmp_pq)],
+            )
+            written = cur.execute(
+                "SELECT count(DISTINCT activityId), count(*) FROM read_parquet(?)", [str(tmp_pq)]
+            ).fetchone()
+            if written != expected:
+                raise DatasetIntegrityError(
+                    f"Merge of '{dataset}' would write (activities, rows)={written}, expected {expected}; "
+                    "the previous Parquet file was kept."
                 )
             os.replace(tmp_pq, pq_file)
+        finally:
+            tmp_pq.unlink(missing_ok=True)
+            cur.execute("DROP TABLE IF EXISTS _merge_owner")
+        # Safe: every delta row is now in the Parquet file, or was replaced by newer rows
+        if has_delta:
             cur.execute(f'DROP TABLE IF EXISTS "{delta_tbl}"')
-            self._invalidate_schema_cache()
-            self.bump_version(dataset)
-            return pq_file
+        self._invalidate_schema_cache()
+        self.bump_version(dataset)
+        return pq_file
+
+    def compact_dataset_to_parquet(self, dataset: str) -> Optional[Path]:
+        """Merge the DuckDB delta table into the sorted ZSTD Parquet file atomically."""
+        pq_file = self.parquet_path(dataset)
+        with self._cursor() as cur:
+            if not self.table_exists(self._delta_table_name(dataset)):
+                return pq_file if pq_file.exists() else None
+            return self._merge_into_parquet(cur, dataset, [])
+
+    def merge_parquet_shards(
+        self, dataset: str, shard_paths: Sequence[str], *, replace_all: bool = False
+    ) -> Optional[Path]:
+        """Merge worker-written Parquet shards (rows ordered by their `_row_seq` column)."""
+        if not shard_paths:
+            return None
+        source = _MergeSource(
+            "read_parquet(?, union_by_name=true)", "_row_seq", [list(shard_paths)], helper_column="_row_seq"
+        )
+        with self._cursor() as cur:
+            return self._merge_into_parquet(cur, dataset, [source], replace_all=replace_all)
 
     def write_activity_dataset_batch(
         self,
@@ -659,7 +862,10 @@ class DuckDBStore:
         *,
         replace_all: bool = False,
     ) -> Optional[Path]:
-        """Atomically write/merge a multi-activity dataset straight into ZSTD Parquet."""
+        """Atomically write/merge a multi-activity dataset straight into ZSTD Parquet.
+
+        `replace_all=True` discards every activity that is not in `combined_df`, pending rows included.
+        """
         import pyarrow as pa
 
         is_arrow = isinstance(combined_df, pa.Table)
@@ -669,61 +875,27 @@ class DuckDBStore:
         if "activityId" not in col_names:
             raise ValueError("combined_df must contain an 'activityId' column")
 
-        delta_tbl = self._delta_table_name(dataset)
-        pq_file = self.parquet_path(dataset)
-        tmp_pq = self.parquet_dir / f".{dataset}.batch.tmp.parquet"
-
-        # Fast-path: direct PyArrow ZSTD-1 write on full replace (3x faster write, ~same size)
-        if replace_all or not pq_file.exists():
-            import pyarrow as pa
-            import pyarrow.parquet as pq
-
-            if isinstance(combined_df, pa.Table):
-                table = combined_df
-            else:
-                df_out = combined_df
-                if not pd.api.types.is_string_dtype(df_out["activityId"].dtype):
-                    df_out = df_out.copy()
-                    df_out["activityId"] = df_out["activityId"].astype(str)
-                table = pa.Table.from_pandas(df_out, preserve_index=False)
-            pq.write_table(table, tmp_pq, compression="zstd", compression_level=1, row_group_size=16384)
-            os.replace(tmp_pq, pq_file)
-            with self._cursor() as cur:
-                if self.table_exists(delta_tbl):
-                    cur.execute(f'DROP TABLE IF EXISTS "{delta_tbl}"')
-                self._invalidate_schema_cache()
-                self.bump_version(dataset)
-            return pq_file
-
-        clean = self._prepare_df_for_duckdb(combined_df)
-        clean["activityId"] = clean["activityId"].astype(str)
+        if is_arrow:
+            seq = pa.array(range(combined_df.num_rows), type=pa.int64())
+            frame: Any = combined_df.append_column("_row_seq", seq)
+        else:
+            if combined_df["activityId"].isna().any():
+                raise ValueError("combined_df contains rows without an activityId")
+            frame = self._prepare_df_for_duckdb(combined_df)
+            frame["activityId"] = frame["activityId"].astype(str)
+            frame["_row_seq"] = range(len(frame))
 
         with self._cursor() as cur:
-            cur.register("_tmp_batch_ds", clean)
+            cur.register("_tmp_batch_ds", frame)
             try:
-                cur.execute(
-                    """
-                    COPY (
-                        SELECT * FROM (
-                            SELECT * FROM read_parquet(?)
-                            WHERE activityId NOT IN (SELECT DISTINCT activityId FROM _tmp_batch_ds)
-                            UNION ALL BY NAME
-                            SELECT * FROM _tmp_batch_ds
-                        )
-                        ORDER BY activityId
-                    ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 16384)
-                    """,
-                    [str(pq_file), str(tmp_pq)],
-                )
+                types = self._relation_types(cur, "_tmp_batch_ds")
+                # An all-None column has no Parquet type: store it as DOUBLE
+                casts = ", ".join(f'CAST("{c}" AS DOUBLE) AS "{c}"' for c, t in types.items() if t == _NULL_TYPE)
+                relation = f"(SELECT * REPLACE ({casts}) FROM _tmp_batch_ds)" if casts else "_tmp_batch_ds"
+                source = _MergeSource(relation, "_row_seq", helper_column="_row_seq")
+                return self._merge_into_parquet(cur, dataset, [source], replace_all=replace_all)
             finally:
                 cur.unregister("_tmp_batch_ds")
-
-            os.replace(tmp_pq, pq_file)
-            if self.table_exists(delta_tbl):
-                cur.execute(f'DROP TABLE IF EXISTS "{delta_tbl}"')
-            self._invalidate_schema_cache()
-            self.bump_version(dataset)
-            return pq_file
 
     # ------------------------------------------------------------------
     # Idempotent CSV -> DuckDB + Parquet ZSTD migration (read-only on CSV)
@@ -770,14 +942,15 @@ class DuckDBStore:
                 tmp_pq = self.parquet_dir / f".{dataset}.mig.parquet"
                 glob_pattern = str(ds_dir / "*.csv")
                 with self._cursor() as cur:
-                    order_col = "activityId, timestamp" if dataset == "timeseries" else "activityId"
-                    try:
-                        cur.execute(
-                            f"""
-                            COPY (
+                    # Keep each file's row order: sorting on activityId alone may shuffle the rows
+                    cur.execute(
+                        """
+                        COPY (
+                            SELECT * EXCLUDE (_file_row) FROM (
                                 SELECT
                                     regexp_extract(filename, '([^/\\\\]+)\\.csv$', 1) AS activityId,
-                                    * EXCLUDE (filename)
+                                    * EXCLUDE (filename),
+                                    row_number() OVER () AS _file_row
                                 FROM read_csv_auto(
                                     ?,
                                     filename=true,
@@ -785,31 +958,12 @@ class DuckDBStore:
                                     ignore_errors=true,
                                     sample_size=-1
                                 )
-                                ORDER BY {order_col}
-                            ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 16384)
-                            """,
-                            [glob_pattern, str(tmp_pq)],
-                        )
-                    except Exception:
-                        # Fallback without timestamp ordering if schema lacks timestamp
-                        cur.execute(
-                            """
-                            COPY (
-                                SELECT
-                                    regexp_extract(filename, '([^/\\\\]+)\\.csv$', 1) AS activityId,
-                                    * EXCLUDE (filename)
-                                FROM read_csv_auto(
-                                    ?,
-                                    filename=true,
-                                    union_by_name=true,
-                                    ignore_errors=true,
-                                    sample_size=-1
-                                )
-                                ORDER BY activityId
-                            ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 16384)
-                            """,
-                            [glob_pattern, str(tmp_pq)],
-                        )
+                            )
+                            ORDER BY activityId, _file_row
+                        ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 16384)
+                        """,
+                        [glob_pattern, str(tmp_pq)],
+                    )
                     os.replace(tmp_pq, pq_out)
                 migrated_datasets += 1
 
@@ -847,15 +1001,12 @@ class DuckDBStore:
             tables_exported += 1
 
         if include_timeseries:
-            pq_ts = self.parquet_path("timeseries")
-            if pq_ts.exists():
+            all_ids = sorted(self.activity_dataset_ids("timeseries"))
+            if all_ids:
                 ts_dir = out / "timeseries"
                 ts_dir.mkdir(parents=True, exist_ok=True)
-                all_ids = self.query_df("SELECT DISTINCT activityId FROM read_parquet(?)", [str(pq_ts)])[
-                    "activityId"
-                ].tolist()
                 for aid in all_ids:
-                    ts_df = self.read_activity_dataset("timeseries", str(aid))
+                    ts_df = self.read_activity_dataset("timeseries", aid)
                     if not ts_df.empty:
                         ts_df.to_csv(ts_dir / f"{aid}.csv", index=False)
                         ts_exported += 1
@@ -902,6 +1053,10 @@ class DuckDBStore:
         self.write_table(name, df)
 
     def append_row(self, relative: str | Path, row: Dict[str, Any], columns: Iterable[str]) -> None:
+        with self.exclusive():
+            self._append_row_locked(relative, row, columns)
+
+    def _append_row_locked(self, relative: str | Path, row: Dict[str, Any], columns: Iterable[str]) -> None:
         df = self.read_csv(relative)
         cols = list(columns)
         if df.empty:
@@ -925,8 +1080,9 @@ class DuckDBStore:
     def upsert(self, relative: str | Path, key_cols: List[str], row: Dict[str, Any]) -> None:
         kind, name, aid = self._resolve_target(relative)
         if kind == "dataset" and name and aid:
-            df = self.read_activity_dataset(name, aid)
-            self.write_activity_dataset(name, aid, pd.concat([df, pd.DataFrame([row])], ignore_index=True))
+            with self.exclusive():
+                df = self.read_activity_dataset(name, aid)
+                self.write_activity_dataset(name, aid, pd.concat([df, pd.DataFrame([row])], ignore_index=True))
             return
         assert name is not None
         row_copy = dict(row)

@@ -12,7 +12,10 @@ from modules.integrations_garmin.slots import render_garmin_settings_slot
 MANIFEST = ModuleManifest(
     id="integrations_garmin",
     name="Garmin Sync & Archive",
-    description="Synchronisation API Garmin Connect (tokens Fernet) et import archive GDPR / FIT ZIP.",
+    description=(
+        "Synchronisation Garmin Personal API officielle (test, 26 endpoints), "
+        "API classique (garminconnect) et import archive GDPR / FIT ZIP."
+    ),
     category="integration",
     icon="🔵",
     default_enabled=True,

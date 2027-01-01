@@ -36,6 +36,7 @@ class Config:
     garmin_password: Optional[str] = None
     garmin_domain: str = "garmin.com"
     garmin_token_store: Optional[Path] = None
+    garmin_personal_api_key: Optional[str] = None
     default_analytics_sports: Tuple[str, ...] = DEFAULT_ANALYTICS_SPORTS
 
     @property
@@ -100,6 +101,7 @@ def load_config(env_path: Optional[Path] = None) -> Config:
         garmin_password=os.getenv("GARMIN_PASSWORD"),
         garmin_domain=garmin_domain,
         garmin_token_store=garmin_token_store,
+        garmin_personal_api_key=os.getenv("GARMIN_PERSONAL_API_KEY"),
         default_analytics_sports=default_analytics_sports,
     )
 

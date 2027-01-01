@@ -92,6 +92,7 @@ FEATURE_CATALOG: Tuple[FeatureSpec, ...] = (
     FeatureSpec("activity.recompute_metrics", "activities", "Recalculer une activité", "action"),
     FeatureSpec("activity.export_gpx", "activities", "Exporter GPX", "action"),
     FeatureSpec("tab.activity.detail.tabs.overview", "activities", "Onglet Séries & Carte", "tab"),
+    FeatureSpec("tab.activity.detail.tabs.laps", "activities", "Onglet Tours", "tab"),
     # Dashboard
     FeatureSpec("page.dashboard", "dashboard", "Dashboard charge & forme", "page"),
     FeatureSpec("dashboard.window_change", "dashboard", "Changer fenêtre Dashboard", "action"),
@@ -634,7 +635,7 @@ class TelemetryService:
 
         # Daily activity series
         if not df.empty:
-            ts_series = pd.to_datetime(df["ts_utc"], utc=True, errors="coerce")
+            ts_series = pd.to_datetime(df["ts_utc"], utc=True, errors="coerce", format="mixed")
             daily = (
                 df.assign(day=ts_series.dt.strftime("%Y-%m-%d"))
                 .groupby("day", as_index=False)

@@ -8,8 +8,6 @@ Separates preprocessing logic from rendering logic for elevation profiles.
 
 from __future__ import annotations
 
-from typing import Optional
-
 import pandas as pd
 from streamlit.logger import get_logger
 

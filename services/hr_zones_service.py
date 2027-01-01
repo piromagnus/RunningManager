@@ -321,7 +321,7 @@ class HrZonesService:
             target_df = working.copy()
         if target_df.empty:
             return 0
-        target_df["sort_date"] = pd.to_datetime(target_df.get("startDate"), errors="coerce")
+        target_df["sort_date"] = pd.to_datetime(target_df.get("startDate"), errors="coerce", format="mixed")
         target_df = target_df.sort_values(["sort_date", "activityId"])
         working, updated = self._backfill_target_rows(working, target_df)
         working, harmonized = self._harmonize_zone_payloads(working, athlete_id=athlete_id)
@@ -352,7 +352,7 @@ class HrZonesService:
         target_df = working[working.get("athleteId", "").astype(str) == str(athlete_id)].copy()
         if target_df.empty:
             return 0
-        target_df["sort_date"] = pd.to_datetime(target_df.get("startDate"), errors="coerce")
+        target_df["sort_date"] = pd.to_datetime(target_df.get("startDate"), errors="coerce", format="mixed")
         target_df = target_df[target_df["sort_date"].notna()]
         target_df = target_df[target_df["sort_date"].dt.date >= from_date]
         if to_date is not None:
@@ -515,7 +515,7 @@ class HrZonesService:
             grouped["speedeq_contrib"] / grouped["speedeq_weight_seconds"],
             np.nan,
         )
-        grouped["date"] = pd.to_datetime(grouped["weekStartDate"], errors="coerce")
+        grouped["date"] = pd.to_datetime(grouped["weekStartDate"], errors="coerce", format="mixed")
         return grouped
 
     def build_activity_zone_speed_points(
@@ -544,7 +544,7 @@ class HrZonesService:
                 rows.append(
                     {
                         "activityId": activity_id,
-                        "date": pd.to_datetime(activity.date, errors="coerce"),
+                        "date": pd.to_datetime(activity.date, errors="coerce", format="mixed"),
                         "zone": int(zone_row.zone),
                         "zone_label": f"Z{int(zone_row.zone)}",
                         "time_seconds": float(zone_row.time_seconds or 0.0),
@@ -580,7 +580,7 @@ class HrZonesService:
             return pd.DataFrame()
 
         filtered = df[df["athleteId"].astype(str) == str(athlete_id)].copy()
-        filtered["date"] = pd.to_datetime(filtered["startDate"], errors="coerce").dt.date
+        filtered["date"] = pd.to_datetime(filtered["startDate"], errors="coerce", format="mixed").dt.date
         filtered = filtered.dropna(subset=["date"])
         filtered = filtered[
             (filtered["date"] >= start_date)
@@ -655,7 +655,7 @@ class HrZonesService:
         if "timestamp" not in ts_df.columns or "hr" not in ts_df.columns:
             return None
         ts_df = ts_df.copy()
-        ts_df["timestamp"] = pd.to_datetime(ts_df["timestamp"], errors="coerce")
+        ts_df["timestamp"] = pd.to_datetime(ts_df["timestamp"], errors="coerce", format="mixed")
         ts_df = _to_numeric(ts_df, ["hr", "paceKmh"])
         ts_df = ts_df.dropna(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
         if ts_df.empty or ts_df["hr"].dropna().empty:
@@ -691,7 +691,7 @@ class HrZonesService:
             return None, None
 
         athlete_id = str(match.iloc[0].get("athleteId") or "").strip() or None
-        activity_date = pd.to_datetime(match.iloc[0].get("startDate"), errors="coerce")
+        activity_date = pd.to_datetime(match.iloc[0].get("startDate"), errors="coerce", format="mixed")
         return athlete_id, (activity_date.date() if pd.notna(activity_date) else None)
 
     def _build_reference_hr_samples(
@@ -714,7 +714,7 @@ class HrZonesService:
             return fallback_hr.dropna()
 
         activities_df = activities_df[activities_df["athleteId"].astype(str) == str(athlete_id)].copy()
-        activities_df["date"] = pd.to_datetime(activities_df["startDate"], errors="coerce").dt.date
+        activities_df["date"] = pd.to_datetime(activities_df["startDate"], errors="coerce", format="mixed").dt.date
         activities_df = activities_df.dropna(subset=["date"])
         activities_df = activities_df[
             (activities_df["date"] >= window_start) & (activities_df["date"] <= activity_date)
@@ -837,7 +837,7 @@ class HrZonesService:
             sub = working.loc[ath_mask].copy()
             if sub.empty:
                 continue
-            sub["_sort_date"] = pd.to_datetime(sub.get("startDate"), errors="coerce")
+            sub["_sort_date"] = pd.to_datetime(sub.get("startDate"), errors="coerce", format="mixed")
             sub = sub.sort_values(["_sort_date", "activityId"])
 
             # Precompute O(1) sliding 90-day histogram across chronologically sorted activities
@@ -1072,7 +1072,7 @@ class HrZonesService:
             if not activity_id:
                 continue
             row_athlete_id = str(row.get("athleteId") or "").strip() or None
-            row_date = pd.to_datetime(row.get("startDate"), errors="coerce")
+            row_date = pd.to_datetime(row.get("startDate"), errors="coerce", format="mixed")
             payload = self.compute_and_store_borders(
                 activity_id,
                 athlete_id=row_athlete_id,
@@ -1098,7 +1098,7 @@ class HrZonesService:
         working = metrics_df[metrics_df["athleteId"].astype(str) == str(athlete_id)].copy()
         if working.empty:
             return None
-        working["date"] = pd.to_datetime(working["startDate"], errors="coerce").dt.date
+        working["date"] = pd.to_datetime(working["startDate"], errors="coerce", format="mixed").dt.date
         working["z1"] = pd.to_numeric(working["hrZone_z1_upper"], errors="coerce")
         working = working[
             working["date"].notna() & working["z1"].notna() & (working["date"] < before_date)
@@ -1140,7 +1140,7 @@ class HrZonesService:
             if subset.empty:
                 continue
 
-            subset["sort_date"] = pd.to_datetime(subset.get("startDate"), errors="coerce")
+            subset["sort_date"] = pd.to_datetime(subset.get("startDate"), errors="coerce", format="mixed")
             subset = subset.sort_values(["sort_date", "activityId"])
             ordered_indices = subset.index.tolist()
             if not ordered_indices:
