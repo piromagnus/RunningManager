@@ -16,6 +16,7 @@ import streamlit as st
 
 from core.ingestion.metadata import ActivityMetadataService
 from core.metrics import MetricsEngine
+from core.sports import normalize_sport_type
 from core.ui.components import render_back_button, render_kpi_row, render_slot_tabs
 from core.ui.echarts import render_echarts
 from modules.activities.charts import build_elevation_option, build_timeseries_option
@@ -183,7 +184,8 @@ def render_activity_detail_page(api: Any) -> None:
     )
 
     # Collapsible action drawer keeps KPIs + tabs + charts immediately visible on phones
-    ctx = {"activity_id": activity_id, "detail": detail, "timeseries_df": ts_df}
+    sport_norm = normalize_sport_type(sport_type)
+    ctx = {"activity_id": activity_id, "detail": detail, "timeseries_df": ts_df, "sport": sport_norm}
     action_contribs = api.registry.slots_for("activity.detail.actions")
     with st.expander("Actions & Export (GPX, Recalcul, Lien, Replan)", expanded=False):
         cols = st.columns(2 + len(action_contribs))
@@ -230,7 +232,7 @@ def render_activity_detail_page(api: Any) -> None:
             st.info("Aucune série temporelle enregistrée pour cette activité.")
             return
         render_echarts(build_timeseries_option(ts_df), height=320, key=f"ts_{activity_id}")
-        render_echarts(build_elevation_option(ts_df), height=250, key=f"el_{activity_id}")
+        render_echarts(build_elevation_option(ts_df, sport=sport_norm), height=260, key=f"el_{activity_id}")
         with st.expander("🗺️ Carte GPS", expanded=False):
             _render_gps_map(ts_df)
 

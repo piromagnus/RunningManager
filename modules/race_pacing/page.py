@@ -13,12 +13,16 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
+from core.metrics.climb_segmentation import CLIMB_SPORTS
+from core.sports import sport_label
 from core.ui.components import render_kpi_row
 from core.ui.echarts import render_echarts
 from modules.race_pacing.charts import build_pacer_elevation_option
 from services.pacer_service import PacerService
 from utils.formatting import fmt_km, fmt_m, format_duration
 from utils.gpx_parser import parse_gpx_to_timeseries
+
+_RP_SPORT_OPTIONS = ["TRAIL_RUN", "HIKE", "BACKCOUNTRY_SKI", "RIDE"]
 
 
 def _handle_replan_handoff(pacer_svc: PacerService) -> None:
@@ -32,8 +36,11 @@ def _handle_replan_handoff(pacer_svc: PacerService) -> None:
     if not {"lat", "lon", "elevationM"}.issubset(ts_df.columns):
         st.error("Impossible de replanifier : GPS et altitude requis.")
         return
+    sport = str(req.get("sport") or "TRAIL_RUN")
+    if sport not in CLIMB_SPORTS:
+        sport = "TRAIL_RUN"
     route_metrics = pacer_svc.preprocess_timeseries_for_pacing(ts_df)
-    segments = pacer_svc.segment_activity_with_actual_pace(route_metrics)
+    segments = pacer_svc.segment_activity_with_actual_pace(route_metrics, sport=sport)
     if segments.empty:
         st.error("Aucune allure historique exploitable pour la replanification.")
         return
@@ -41,6 +48,7 @@ def _handle_replan_handoff(pacer_svc: PacerService) -> None:
     name = str(req.get("activity_name") or f"Activité {aid}")
     st.session_state["rp_race_id"] = None
     st.session_state["rp_race_name"] = f"Replan - {name}"
+    st.session_state["rp_sport"] = sport
     st.session_state["rp_metrics"] = route_metrics
     st.session_state["rp_segments"] = segments
     st.session_state["rp_aid_km"] = []
@@ -79,6 +87,16 @@ def render_race_pacing_page(api: Any) -> None:
                             metadata={"race_id": rid},
                         )
     with c_up:
+        rp_sport = st.selectbox(
+            "Discipline (granularité de segmentation)",
+            _RP_SPORT_OPTIONS,
+            index=_RP_SPORT_OPTIONS.index(st.session_state.get("rp_sport", "TRAIL_RUN"))
+            if st.session_state.get("rp_sport") in _RP_SPORT_OPTIONS
+            else 0,
+            format_func=sport_label,
+            key="rp_sport_select",
+        )
+        st.session_state["rp_sport"] = rp_sport
         gpx_file = st.file_uploader("Charger un GPX (trace ou itinéraire)", type=["gpx"], key="rp_gpx")
         if gpx_file is not None and st.button("Segmenter le parcours", type="primary"):
             with api.telemetry.measure("race_pacing.segment_gpx", "segment", module_id="race_pacing") as meta:
@@ -91,9 +109,10 @@ def render_race_pacing_page(api: Any) -> None:
                     )
                 else:
                     metrics_df = pacer_svc.preprocess_timeseries_for_pacing(ts)
-                    segs = pacer_svc.segment_course(metrics_df, aid_stations_km=[])
+                    segs = pacer_svc.segment_course(metrics_df, aid_stations_km=[], sport=rp_sport)
                     meta["valid"] = True
                     meta["segments"] = len(segs)
+                    meta["sport"] = rp_sport
                     st.session_state["rp_race_id"] = None
                     st.session_state["rp_race_name"] = gpx_file.name.rsplit(".", 1)[0]
                     st.session_state["rp_metrics"] = metrics_df
@@ -104,7 +123,15 @@ def render_race_pacing_page(api: Any) -> None:
     metrics_df = st.session_state.get("rp_metrics")
     segments_df = st.session_state.get("rp_segments")
     if isinstance(metrics_df, pd.DataFrame) and not metrics_df.empty:
-        render_echarts(build_pacer_elevation_option(metrics_df), height=280, key="rp_elev")
+        render_echarts(
+            build_pacer_elevation_option(
+                metrics_df,
+                segments_df=segments_df if isinstance(segments_df, pd.DataFrame) else None,
+                aid_stations_km=st.session_state.get("rp_aid_km", []),
+            ),
+            height=290,
+            key="rp_elev",
+        )
 
     if not isinstance(segments_df, pd.DataFrame) or segments_df.empty:
         st.info("Importez un fichier GPX ou sélectionnez une course enregistrée.")
@@ -131,7 +158,11 @@ def render_race_pacing_page(api: Any) -> None:
             st.error(f"Ravitaillements invalides ({exc}). Saisissez des km numériques séparés par des virgules.")
         else:
             st.session_state["rp_aid_km"] = aids
-            st.session_state["rp_segments"] = pacer_svc.segment_course(metrics_df, aid_stations_km=aids)
+            st.session_state["rp_segments"] = pacer_svc.segment_course(
+                metrics_df,
+                aid_stations_km=aids,
+                sport=str(st.session_state.get("rp_sport") or "TRAIL_RUN"),
+            )
             api.telemetry.track(
                 "race_pacing.apply_aid_stations",
                 "apply",

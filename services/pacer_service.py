@@ -95,35 +95,22 @@ class PacerService:
         aid_stations_km: list[float],
         min_seg_len_m: int = 150,
         max_splits_per_long_up: int = 5,
+        sport: str = "TRAIL_RUN",
     ) -> pd.DataFrame:
-        """Segment course by grade and aid stations.
-
-        Simplified 5-step pipeline:
-        1. Get segments with mean elevation gain
-        2. Merge small segments (< 1 km-eq) with closest neighbor
-        3. Merge small descents in uphill or small uphills in downhill
-        4. Merge consecutive segments with same type
-        5. Final cleanup: merge any remaining small segments (< 1 km-eq)
-
-        Args:
-            df: Preprocessed DataFrame with cumulated_distance (km), elevationM_ma_5, grade_ma_10
-            aid_stations_km: List of aid station positions in km
-            min_seg_len_m: Minimum segment length in meters (unused, kept for compatibility)
-            max_splits_per_long_up: Maximum splits for long uphill segments (unused, kept for compatibility)
-
-        Returns:
-            DataFrame with segment metrics
-        """
+        """Segment course using the unified activity-adaptive prominence + grade-trim engine."""
         return self.segmentation.segment_course(
             df,
             aid_stations_km,
             min_seg_len_m=min_seg_len_m,
             max_splits_per_long_up=max_splits_per_long_up,
+            sport=sport,
         )
 
-    def segment_activity_with_actual_pace(self, metrics_df: pd.DataFrame) -> pd.DataFrame:
+    def segment_activity_with_actual_pace(
+        self, metrics_df: pd.DataFrame, *, sport: str = "TRAIL_RUN"
+    ) -> pd.DataFrame:
         """Segment an activity route and seed each segment with its recorded pace."""
-        segments_df = self.segment_course(metrics_df, [])
+        segments_df = self.segment_course(metrics_df, [], sport=sport)
         if segments_df.empty:
             return segments_df
 

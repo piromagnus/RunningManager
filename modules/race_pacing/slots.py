@@ -45,6 +45,7 @@ def render_replan_action_slot(api: Any, ctx: Dict[str, Any]) -> None:
         st.session_state["race_pacing_replan_request"] = {
             "activity_id": activity_id,
             "activity_name": getattr(detail, "title", None) or f"Activité {activity_id}",
+            "sport": ctx.get("sport") or "TRAIL_RUN",
             "timeseries_df": ts_df.copy(),
         }
         st.switch_page(st.session_state["_page_map"]["race_pacing"])

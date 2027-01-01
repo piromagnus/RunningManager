@@ -8,6 +8,8 @@ import numpy as np
 import pandas as pd
 from streamlit.logger import get_logger
 
+from core.metrics.climb_segmentation import partition_route_segments
+from core.sports import normalize_sport_type
 from services.pacer.segment_merger import SegmentMerger
 from services.planner_service import PlannerService
 from utils.elevation import compute_avg_grade
@@ -36,41 +38,86 @@ class SegmentationService:
         aid_stations_km: list[float],
         min_seg_len_m: int = 150,
         max_splits_per_long_up: int = 5,
+        sport: str = "TRAIL_RUN",
     ) -> pd.DataFrame:
-        """Segment course by grade and aid stations."""
-        if df.empty or "cumulated_distance" not in df.columns or "grade_ma_10" not in df.columns:
+        """Segment course using the unified activity-adaptive prominence + grade-trim engine."""
+        if df.empty or "cumulated_distance" not in df.columns:
             logger.warning("Insufficient data for segmentation")
             return pd.DataFrame()
 
+        elev_col = "elevationM" if "elevationM" in df.columns else (
+            "elevationM_ma_5" if "elevationM_ma_5" in df.columns else None
+        )
+        if elev_col is None:
+            logger.warning("Missing elevation column for segmentation")
+            return pd.DataFrame()
+
         df = df.copy().reset_index(drop=True)
+        sport_norm = normalize_sport_type(sport) or "TRAIL_RUN"
+        dist_km = pd.to_numeric(df["cumulated_distance"], errors="coerce").to_numpy(dtype=float)
+        elev_m = pd.to_numeric(df[elev_col], errors="coerce").to_numpy(dtype=float)
 
-        aid_stations_km = sorted([float(x) for x in aid_stations_km if x > 0])
-        max_distance = df["cumulated_distance"].max()
-        aid_stations_km = [x for x in aid_stations_km if x <= max_distance]
-        aid_stations_km_set = set(aid_stations_km)
+        max_distance = float(np.nanmax(dist_km)) if np.isfinite(dist_km).any() else 0.0
+        clean_aids = sorted([float(x) for x in aid_stations_km if 0.0 < float(x) <= max_distance])
 
-        segments_df = self._get_initial_segments_with_mean_elevation(df, aid_stations_km_set)
-        segments_df = segments_df.sort_values("startKm").reset_index(drop=True)
-        segments_df["segmentId"] = range(len(segments_df))
+        raw_parts = partition_route_segments(
+            dist_km,
+            elev_m,
+            sport=sport_norm,
+            aid_stations_km=clean_aids,
+            min_flat_gap_km=max(0.05, float(min_seg_len_m) / 1000.0),
+        )
+        if not raw_parts:
+            return pd.DataFrame()
 
-        segments_df = self._merge_small_segments_with_closest(segments_df, df, aid_stations_km_set)
-        segments_df = segments_df.sort_values("startKm").reset_index(drop=True)
-        segments_df["segmentId"] = range(len(segments_df))
+        has_gps = "lat" in df.columns and "lon" in df.columns
+        segments: list[dict] = []
+        for idx, part in enumerate(raw_parts):
+            start_km = float(part["startKm"])
+            end_km = float(part["endKm"])
+            distance_km = float(part["distanceKm"])
+            elev_gain = float(part["elevGainM"])
+            elev_loss = float(part["elevLossM"])
+            avg_grade = float(part["avgGrade"])
+            trend = str(part["trend"])
+            if trend == "flat":
+                seg_type = "flat"
+            else:
+                elev_delta_per_km = abs(elev_gain - elev_loss) / distance_km if distance_km > 0 else 0.0
+                seg_type = classify_grade_pacer_5cat(avg_grade, elev_delta_per_km)
+                if trend == "climb" and seg_type in ("flat", "down", "steep_down"):
+                    seg_type = "run_up"
+                elif trend == "descent" and seg_type in ("flat", "run_up", "steep_up"):
+                    seg_type = "down"
 
-        segments_df = self._merge_contrary_trend_segments(segments_df, df, aid_stations_km_set)
-        segments_df = segments_df.sort_values("startKm").reset_index(drop=True)
-        segments_df["segmentId"] = range(len(segments_df))
+            distance_eq_km = self.planner.compute_distance_eq_km(distance_km, elev_gain)
+            segment_dict = {
+                "segmentId": idx,
+                "type": seg_type,
+                "startKm": start_km,
+                "endKm": end_km,
+                "distanceKm": distance_km,
+                "elevGainM": elev_gain,
+                "elevLossM": elev_loss,
+                "avgGrade": avg_grade,
+                "isAidSplit": bool(part["isAidSplit"]),
+                "distanceEqKm": distance_eq_km,
+                "speedEqKmh": 0.0,
+                "speedKmh": 0.0,
+                "timeSec": 0,
+            }
+            if has_gps:
+                s_idx = int(np.argmin(np.abs(dist_km - start_km)))
+                e_idx = int(np.argmin(np.abs(dist_km - end_km)))
+                if pd.notna(df.loc[s_idx, "lat"]) and pd.notna(df.loc[s_idx, "lon"]):
+                    segment_dict["startLat"] = float(df.loc[s_idx, "lat"])
+                    segment_dict["startLon"] = float(df.loc[s_idx, "lon"])
+                if pd.notna(df.loc[e_idx, "lat"]) and pd.notna(df.loc[e_idx, "lon"]):
+                    segment_dict["endLat"] = float(df.loc[e_idx, "lat"])
+                    segment_dict["endLon"] = float(df.loc[e_idx, "lon"])
+            segments.append(segment_dict)
 
-        segments_df = self._merge_consecutive_same_type_segments(segments_df, df, aid_stations_km_set)
-        segments_df = segments_df.sort_values("startKm").reset_index(drop=True)
-        segments_df["segmentId"] = range(len(segments_df))
-
-        segments_df = self._merge_small_segments_with_closest(segments_df, df, aid_stations_km_set)
-        segments_df = segments_df.sort_values("startKm").reset_index(drop=True)
-        segments_df["segmentId"] = range(len(segments_df))
-
-        df = self._rebuild_segments_df_with_types(df, segments_df)
-        return self._compute_segment_metrics(df, segments_df, aid_stations_km_set)
+        return pd.DataFrame(segments)
 
     def _get_initial_segments_with_mean_elevation(
         self, df: pd.DataFrame, aid_stations_km_set: set[float]
