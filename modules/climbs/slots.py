@@ -17,6 +17,7 @@ from core.sports import normalize_sport_type
 from core.ui.components import render_kpi_row
 from core.ui.echarts import render_echarts
 from modules.climbs.charts import build_segmented_elevation_option
+from modules.climbs.power import Bike, calculate
 from modules.climbs.segmentation import CLIMB_SPORTS, format_anomaly_reasons, vma_group_label
 from modules.climbs.service import ClimbsService
 from utils.formatting import fmt_decimal, format_duration
@@ -30,8 +31,13 @@ def format_ranking_table(ranking: pd.DataFrame, metric_col: str) -> pd.DataFrame
         "rank", "name", "startTime", "segmentId", "distanceKm", "elevGainM", "elevLossM",
         "avgGrade", "movingSec", metric_col, "meanHrr", "anomalyReasons", "isExcluded",
     ]
-    display_cols = [c for c in display_cols if c in ranking.columns]
+    if "bikeWkg" in ranking:
+        display_cols.extend(["elapsedSec", "bikeWkg", "bikeW"])
+    display_cols = [c for c in dict.fromkeys(display_cols) if c in ranking.columns]
     df = ranking[display_cols].copy()
+    for col, digits in (("bikeWkg", 2), ("bikeW", 0)):
+        if col in df:
+            df[col] = df[col].map(lambda v, digits=digits: fmt_decimal(v, digits) if pd.notna(v) else "—")
     if "anomalyReasons" in df.columns:
         df["anomalyReasons"] = df["anomalyReasons"].map(
             lambda r: f"⚠️ {format_anomaly_reasons(r)}" if format_anomaly_reasons(r) else ""
@@ -39,18 +45,19 @@ def format_ranking_table(ranking: pd.DataFrame, metric_col: str) -> pd.DataFrame
     if "avgGrade" in df.columns:
         df["avgGrade"] = (pd.to_numeric(df["avgGrade"], errors="coerce") * 100.0).round(1)
     rename_map = {
+        "elapsedSec": "Écoulé (s)", "bikeWkg": "W/kg", "bikeW": "W estimés",
         "rank": "#", "name": "Activité", "startTime": "Date", "segmentId": "Seg",
         "distanceKm": "Dist (km)", "elevGainM": "D+ (m)", "elevLossM": "D- (m)",
         "avgGrade": "Pente %", "movingSec": "Temps (s)", "meanHrr": "%HRR",
         "isExcluded": "Exclu", "anomalyReasons": "Alerte", "vamMovMh": "m+/h",
-        "descentMovMh": "m-/h", "vceMhPerPctHrr": "m+/h/%HRR", "wKgEst": "W/kg",
+        "descentMovMh": "m-/h", "vceMhPerPctHrr": "m+/h/%HRR",
     }
     df = df.rename(columns=rename_map)
     if "Date" in df.columns:
         df["Date"] = df["Date"].astype(str).str.slice(0, 10)
     if "Temps (s)" in df.columns:
         df["Temps (s)"] = (pd.to_numeric(df["Temps (s)"], errors="coerce") / 60.0).round(1)
-        df = df.rename(columns={"Temps (s)": "Temps (min)"})
+        df = df.rename(columns={"Temps (s)": "Mobile (min)"})
     if "%HRR" in df.columns:
         df["%HRR"] = (pd.to_numeric(df["%HRR"], errors="coerce") * 100.0).round(0)
     return df
@@ -167,6 +174,25 @@ def render_activity_climbs_tab(api: Any, ctx: Dict[str, Any]) -> None:
     # Segment table
     st.markdown("**Segments détectés**")
     table_df = _segment_table_df(segments)
+    if sport == "RIDE":
+        mass = svc.athlete_mass(athlete_id) if athlete_id else None
+        bike = st.session_state.get(f"bike_model_{athlete_id}", Bike(mass or 70.0))
+        trace = (
+            ts_df if not ts_df.empty else api.store.read_activity_dataset("timeseries", activity_id)
+        )
+        rides = segments.assign(sportType=row.get("sportType"))
+        calculated, _ = calculate(rides, lambda _: trace, bike)
+        if calculated.bikeW.notna().any():
+            table_df["W/kg"] = calculated.bikeWkg.map(
+                lambda x: fmt_decimal(x, 2) if pd.notna(x) else "—"
+            )
+            table_df["W estimés"] = calculated.bikeW.map(
+                lambda x: fmt_decimal(x, 0) if pd.notna(x) else "—"
+            )
+            st.caption(
+                f"Estimation au pédalier · hypothèse cycliste {fmt_decimal(bike.rider, 1)} kg, "
+                f"matériel {fmt_decimal(bike.equipment, 1)} kg. Réglages dans Montées."
+            )
     if not table_df.empty:
         st.dataframe(table_df, width="stretch", hide_index=True)
 

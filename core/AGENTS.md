@@ -20,3 +20,7 @@ Indispensable foundation of RunningManager. **Invariant**: `core/` MUST NEVER im
 | `core/metrics/` | `MetricsEngine` façade, `fast_rebuild.py` (portable `forkserver`/`spawn` single-pass Parquet/GMM cache rebuild with adaptive RAM/CPU budget), `physiological.py` (30 reusable analytics helpers) |
 | `core/ui/` | Apache ECharts builders, LTTB downsampling, CSS design system, KPI cards, Slot renderers |
 | `core/pages/` | Always-on core pages: `home.py`, `athlete.py`, `settings.py` (with Modules toggle UI) |
+
+## Climb segments
+
+- `metrics/climb_segmentation.py` retains nullable `wKgEst` for schema compatibility. The climbs module computes cycling power from traces and rider settings after segmentation.

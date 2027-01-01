@@ -1249,7 +1249,8 @@ st.session_state["core_api"] = api
         script_path.write_text(script, encoding="utf-8")
         return str(script_path)
 
-    def test_render_climbs_page_no_exceptions(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("sport", ["TRAIL_RUN", "RIDE"])
+    def test_render_climbs_page_no_exceptions(self, tmp_path: Path, sport: str) -> None:
         """render_climbs_page should run without exceptions."""
         from streamlit.testing.v1 import AppTest
 
@@ -1267,7 +1268,7 @@ st.session_state["core_api"] = api
                     {
                         "activityId": "act-1",
                         "athleteId": "ath-1",
-                        "sportType": "TrailRun",
+                        "sportType": sport,
                         "name": "Test Trail",
                         "startTime": "2025-06-01T08:00:00Z",
                         "hasTimeseries": True,
@@ -1285,6 +1286,22 @@ render_climbs_page(api)
         at = AppTest.from_file(script_path, default_timeout=30)
         at.run()
         assert not at.exception, f"Page crashed: {at.exception}"
+        at.selectbox(key="climbs_sport").select(sport).run()
+        assert not at.exception
+        if sport != "RIDE":
+            assert "W/kg" not in at.dataframe[0].value
+            assert not at.toggle
+            return
+        assert "W/kg" in at.dataframe[0].value
+        at.number_input(key="climbs_mass_ath-1").set_value(70.0).run()
+        assert not at.exception
+        assert "Watts" in at.dataframe[0].value
+        at.toggle(key="climbs_simulate").set_value(True).run()
+        assert not at.exception
+        assert "95 % simulés (W)" in at.dataframe[0].value
+        at.selectbox(key="climbs_sort").select("Puissance (W/kg)").run()
+        assert not at.exception
+        assert list(at.dataframe[-1].value).count("W/kg") == 1
 
     def test_render_activity_climbs_tab_no_exceptions(self, tmp_path: Path) -> None:
         """render_activity_climbs_tab should run without exceptions."""
@@ -1484,3 +1501,112 @@ class TestRealDataValidation:
             assert 98.0 <= capture_pct <= 103.5, (
                 f"{sport}: D+ capture {capture_pct:.2f}% outside [98.0%, 103.5%]"
             )
+
+
+def test_bike_mechanical_balance():
+    from modules.climbs.power import Bike, energy
+
+    t = np.arange(121.0)
+    d = 5 * t
+    flat = np.zeros_like(t)
+    bike = Bike(70)
+    expected = (80 * 9.80665 * 0.005 * 5 + 0.5 * 1.225 * 0.32 * 5**3) / 0.97
+    assert energy(t, flat, d, bike)[-1, 0] / 120 == pytest.approx(expected)
+    ideal = Bike(70, crr=0, cda=0, efficiency=1)
+    assert energy(t, t / 2, d, ideal)[-1, 0] == pytest.approx(80 * 9.80665 * 60)
+    assert energy(t, flat, d, Bike(70, wind=2))[-1, 0] > expected * 120
+    assert energy(t, flat, d, Bike(70, wind=-2))[-1, 0] < expected * 120
+    assert energy(t, flat, np.maximum(0, t - 10) * 5, ideal)[-1, 0] == pytest.approx(80 * 25 / 2)
+    with pytest.raises(ValueError):
+        Bike(70, efficiency=0)
+
+
+def test_bike_records_ignore_device_power_and_respect_gaps():
+    from modules.climbs.power import Bike, calculate
+    from modules.climbs.uncertainty import Scenario, simulate_profile
+
+    ranking = pd.DataFrame(
+        [
+            dict(
+                activityId="a",
+                segmentId=1,
+                segmentType="climb",
+                sport="RIDE",
+                startKm=0.05,
+                endKm=0.65,
+                wKgEst=1234,
+            )
+        ]
+    )
+    trace = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2026-01-01", periods=151, freq="s"),
+            "paceKmh": 18.0,
+            "elevationM": np.arange(151) * 0.25,
+            "watts": 9000.0,
+        }
+    )
+    bike = Bike(70)
+    full, records = calculate(ranking, lambda _: trace, bike)
+    assert records.minutes.tolist() == [1, 2]
+    assert records.bikeW.iloc[1] == pytest.approx(full.bikeW.iloc[0])
+    assert records.bikeWkg.iloc[0] == pytest.approx(records.bikeW.iloc[0] / 70)
+    other = calculate(ranking, lambda _: trace.assign(watts=0.0), bike)[1]
+    pd.testing.assert_frame_equal(records, other)
+    partial, rec = calculate(ranking, lambda _: trace.drop(index=range(45, 99)), bike)
+    assert partial.bikeW.isna().all() and rec.empty
+    scenario = Scenario(
+        0, 0, 0, draws=32, drift_m_h=0, crr_relative=0, cda_relative=0, distance_relative=0
+    )
+    sims = simulate_profile(ranking, lambda _: trace, bike, scenario)
+    np.testing.assert_allclose(sims.lowW, records.bikeW)
+    np.testing.assert_allclose(sims.highW, records.bikeW)
+
+
+@pytest.mark.parametrize(
+    "sport", ["TRAIL_RUN", "HIKE", "BACKCOUNTRY_SKI", "VirtualRide", "IndoorCycling", "EBikeRide"]
+)
+def test_no_power_outside_unassisted_cycling(sport):
+    from core.sports import normalize_sport_type
+    from modules.climbs.power import Bike, calculate
+
+    ranking = pd.DataFrame(
+        [
+            dict(
+                activityId="a",
+                sport=normalize_sport_type(sport),
+                sportType=sport,
+                segmentType="climb",
+            )
+        ]
+    )
+    _, records = calculate(ranking, lambda _: pytest.fail("Unexpected trace read"), Bike(70))
+    assert records.empty
+
+
+def test_bike_altitude_jump_at_stop_cannot_win():
+    from modules.climbs.power import Bike, calculate
+
+    t = np.arange(101)
+    trace = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2026-01-01", periods=len(t), freq="s"),
+            "paceKmh": np.where((t >= 48) & (t <= 52), 0.0, 18.0),
+            "elevationM": t * 0.1 + np.clip(t - 48, 0, 4) * 4,
+        }
+    )
+    ranking = pd.DataFrame(
+        [
+            dict(
+                activityId="a",
+                segmentId=1,
+                segmentType="climb",
+                sport="RIDE",
+                startKm=0.0,
+                endKm=0.475,
+            )
+        ]
+    )
+    full, records = calculate(ranking, lambda _: trace, Bike(70))
+    assert full.bikeW.isna().all()
+    assert records.empty

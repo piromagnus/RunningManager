@@ -21,7 +21,14 @@ Each module under `modules/<id>/` is self-contained, declares a `MANIFEST` in `m
 | `race_pacing` | `coaching` | Race Pacing | Injects Replan action, Pacing comparison tab |
 | `hr_zones` | `analysis` | — | Injects HR Zones tabs/section + `MetricsRecomputed` hook |
 | `speed_profile` | `analysis` | — | Injects Speed Profile & HRR tabs + `MetricsRecomputed` hook |
-| `climbs` | `analysis` | Montées | Climb/descent prominence segmentation (`m+/h`, `m-/h`), uphill VMA, per-sport ranking & exclusions; injects `activity.detail.tabs` + hooks |
+| `climbs` | `analysis` | Montées | Climb/descent prominence segmentation (`m+/h`, `m-/h`), uphill VMA, cycling power records, per-sport ranking & exclusions; injects `activity.detail.tabs` + hooks |
 | `similar_activities` | `analysis` | Similaires | Geo route fingerprinting (Chamfer/corridor) + terrain/effort matching + longitudinal progression (`EF`, `Iso-FC`, `Pa:HR`, Theil-Sen); injects `activity.detail.tabs` + hook |
 | `integrations_strava` | `integration` | — | Injects Strava archive & API sync into `settings.integrations` |
 | `integrations_garmin` | `integration` | — | Injects Garmin archive & API sync into `settings.integrations` |
+
+## Climbs power
+
+- `climbs/power.py` estimates outdoor cycling crank work from time, elevation, distance and bike setup. Never use device watts or cached `wKgEst`.
+- Exclude identified assisted, indoor and virtual rides. Split before smoothing at gaps over 30 s and inconsistent elevation jumps.
+- `climbs/power_ui.py` caches by store, trace version, selection and bike model.
+- `climbs/uncertainty.py` simulates record selection and parameter sensitivity. See `docs/climb_power.md` and `scripts/audit_climb_power.py`.

@@ -16,6 +16,7 @@ from core.sports import sport_label
 from core.ui.components import render_kpi_row, select_athlete
 from core.ui.echarts import render_echarts
 from modules.climbs.charts import build_vam_ranking_option, build_vma_envelope_option
+from modules.climbs.power_ui import bike_ranking, render_power, settings
 from modules.climbs.segmentation import (
     CLIMB_SPORTS,
     VMA_GROUPS,
@@ -46,7 +47,8 @@ def _sort_metrics_for(sport: str, segment_type: str) -> dict[str, str]:
         metrics["Efficacité cardiaque (m+/h/%HRR)"] = "vceMhPerPctHrr"
     metrics["D+ / D- (m)"] = "elevGainM" if segment_type == "climb" else "elevLossM"
     if sport == "RIDE" and segment_type == "climb":
-        metrics["W/kg estimé"] = "wKgEst"
+        metrics["Puissance (W/kg)"] = "bikeWkg"
+        metrics["Puissance (W)"] = "bikeW"
     return metrics
 
 
@@ -59,7 +61,9 @@ def _y_name_for(metric_col: str, segment_type: str) -> str:
         return "m+/h" if segment_type == "climb" else "m-/h"
     if metric_col == "vceMhPerPctHrr":
         return "m+/h par %HRR"
-    if metric_col == "wKgEst":
+    if metric_col == "bikeW":
+        return "W"
+    if metric_col == "bikeWkg":
         return "W/kg"
     return "D+ (m)" if segment_type == "climb" else "D- (m)"
 
@@ -134,6 +138,11 @@ def render_climbs_page(api: Any) -> None:
         include_anomalies=include_anomalies,
     )
 
+    bike = None
+    if sport == "RIDE" and segment_type == "climb" and not ranking.empty:
+        bike = settings(athlete_id, svc.athlete_mass(athlete_id))
+        ranking, records = bike_ranking(api.store, ranking, bike, metric_col)
+
     # --- Ranking KPI row ---
     kpi_items: list[tuple[str, str, Any]] = []
     if not ranking.empty:
@@ -168,6 +177,8 @@ def render_climbs_page(api: Any) -> None:
     )
 
     if segment_type == "climb":
+        if bike:
+            render_power(api.store, ranking, records, bike)
         active_group = vma_group_for_sport(sport)
         active_vma = vma_by_group.get(active_group, {})
         group_climbs = svc.get_vma_group_climbs(

@@ -32,6 +32,7 @@ Pruned, high-signal pytest suite (weighted set cover over mutation kill matrix +
 | `test_gpx_export.py` | GPX 1.1 export |
 | `test_hr_zones_service.py` | GMM HR zones & border evolution |
 | `test_hr_cluster.py` | HR/speed cluster analysis |
+| `test_climbs_module.py` | Climb segmentation, ranking, cycling physics, sport isolation, trace gaps and simulated records |
 | `test_speed_profile_service.py` | Minetti speed profile computation |
 | `test_strava_service.py` | Strava OAuth Fernet token encryption & sync |
 | `test_strava_archive_service.py` | Strava GDPR ZIP merge-safe import |

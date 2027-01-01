@@ -952,14 +952,6 @@ def segment_climbs_and_descents(
         if is_climb and np.isfinite(mean_hrr) and mean_hrr > 0.15 and vam_mov > 0:
             vce = vam_mov / (mean_hrr * 100.0)
 
-        # Cycling W/kg estimate (Ferrari/Coggan): W/kg = VAM / (200 + 10 * grade%)
-        w_kg = np.nan
-        if sport == "RIDE" and is_climb and vam_mov > 0:
-            grade_pct = avg_grade * 100.0
-            denom = 200.0 + 10.0 * grade_pct
-            if denom > 0:
-                w_kg = vam_mov / denom
-
         # Walk territory (Giovanelli 2016): grade >= 28% for trail/hike
         is_walk = bool(
             sport in ("TRAIL_RUN", "HIKE") and is_climb and avg_grade >= _WALK_TERRITORY_GRADE
@@ -1006,7 +998,7 @@ def segment_climbs_and_descents(
                 "maxHr": round(max_hr_seg, 1) if np.isfinite(max_hr_seg) else np.nan,
                 "meanHrr": round(mean_hrr, 4) if np.isfinite(mean_hrr) else np.nan,
                 "vceMhPerPctHrr": round(vce, 2) if np.isfinite(vce) else np.nan,
-                "wKgEst": round(w_kg, 2) if np.isfinite(w_kg) else np.nan,
+                "wKgEst": np.nan,  # Legacy schema only. Bike setup is applied at display time.
                 "isWalkTerritory": is_walk,
                 "isAnomaly": is_anomaly,
                 "anomalyReasons": ",".join(reasons),

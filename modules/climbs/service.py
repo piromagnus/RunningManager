@@ -116,6 +116,17 @@ class ClimbsService:
     # ------------------------------------------------------------------
     # HR profile helper
     # ------------------------------------------------------------------
+    def athlete_mass(self, athlete_id: str) -> float | None:
+        athletes = self.store.read_csv("athlete.csv")
+        if not {"athleteId", "weightKg"}.issubset(athletes):
+            return None
+        weights = athletes.loc[athletes.athleteId.astype(str) == str(athlete_id), "weightKg"]
+        if not weights.empty:
+            kg = pd.to_numeric(weights.iloc[0], errors="coerce")
+            if pd.notna(kg) and 0 < kg < float("inf"):
+                return float(kg)
+        return None
+
     def _athlete_hr_profile(self, athlete_id: Optional[str]) -> Tuple[float, float]:
         hr_rest, hr_max = 55.0, 195.0
         if not athlete_id:
@@ -343,6 +354,8 @@ class ClimbsService:
 
         if climbs.empty:
             return pd.DataFrame()
+
+        climbs = climbs.drop(columns=["wKgEst"], errors="ignore")
 
         # Sort & rank
         if sort_by in climbs.columns:
