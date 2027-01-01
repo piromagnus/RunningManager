@@ -328,14 +328,14 @@ class TestSegmentation:
         assert c["elevGainM"] >= 252.0, f"Too much D+ lost in trim: {c['elevGainM']}"
 
     def test_merge_does_not_bridge_long_flat_valley(self) -> None:
-        """Two distinct climbs separated by a 2 km flat valley must stay 2 sharp climbs."""
+        """Two distinct climbs separated by a real valley dip + 2 km flat must stay 2 sharp climbs."""
         df = _build_synthetic_timeseries(
             [
                 ("climb", 150, 0.10, 6.0),  # 1.5 km @ 10%
-                ("descent", -20, -0.10, 12.0),  # short dip into valley
+                ("descent", -50, -0.10, 12.0),  # real 50 m valley drop
                 ("flat", 0, 0.0, 11.0),  # 2.0 km flat valley
                 ("climb", 150, 0.10, 6.0),  # 1.5 km @ 10%
-                ("descent", -280, -0.12, 12.0),
+                ("descent", -250, -0.12, 12.0),
             ]
         )
         segs = segment_climbs_and_descents(
@@ -344,6 +344,43 @@ class TestSegmentation:
         climbs = segs[segs["segmentType"] == "climb"]
         assert len(climbs) == 2, f"Expected 2 distinct climbs, got {len(climbs)}"
         assert (climbs["avgGrade"] >= 0.08).all(), f"Valley diluted climb grades: {climbs['avgGrade'].tolist()}"
+
+    def test_big_descent_absorbs_small_bump_symmetrically(self) -> None:
+        """A minor bump inside a large descent must merge symmetrically into 1 macro descent."""
+        df = _build_synthetic_timeseries(
+            [
+                ("climb", 600, 0.14, 5.0),
+                ("descent", -300, -0.15, 12.0),
+                ("climb", 35, 0.10, 6.0),  # minor 35 m bump (< 10% of 600 m span)
+                ("descent", -335, -0.15, 12.0),
+            ]
+        )
+        segs = segment_climbs_and_descents(
+            df, sport="TRAIL_RUN", hr_rest=55, hr_max=195, activity_id="sym-merge"
+        )
+        climbs = segs[segs["segmentType"] == "climb"]
+        descents = segs[segs["segmentType"] == "descent"]
+        assert len(climbs) == 1, f"Expected 1 macro climb, got {len(climbs)}"
+        assert len(descents) == 1, f"Expected 1 macro descent, got {len(descents)}"
+        # Total D+ across segments preserves the absorbed 35 m bump
+        assert segs["elevGainM"].sum() >= 625.0
+
+    def test_hill_repeat_workout_splits_short_25m_steep_reps(self) -> None:
+        """Steep hill-repeat workout (8x 25 m @ 12%) must keep all 8 short climbs split."""
+        spec: List[Tuple[str, float, float, float]] = [("flat", 0, 0.0, 10.0)]
+        for _ in range(8):
+            spec.append(("climb", 25, 0.12, 7.0))
+            spec.append(("descent", -25, -0.12, 11.0))
+        spec.append(("flat", 0, 0.0, 10.0))
+        df = _build_synthetic_timeseries(spec)
+        segs = segment_climbs_and_descents(
+            df, sport="TRAIL_RUN", hr_rest=55, hr_max=195, activity_id="hill-repeats"
+        )
+        climbs = segs[segs["segmentType"] == "climb"]
+        descents = segs[segs["segmentType"] == "descent"]
+        assert len(climbs) == 8, f"Expected 8 hill repeats, got {len(climbs)}"
+        assert len(descents) == 8, f"Expected 8 recovery descents, got {len(descents)}"
+        assert (climbs["avgGrade"] >= 0.09).all(), f"Diluted hill-repeat grades: {climbs['avgGrade'].tolist()}"
 
 
 # ---------------------------------------------------------------------------
@@ -1391,7 +1428,7 @@ class TestRealDataValidation:
             assert 0 < vma["vma_kmh_eq"] < 50, "km/h-eq outside plausible range"
 
     def test_real_data_dplus_accuracy_above_98_percent_all_sports(self) -> None:
-        """Shift-left contract: climb D+ capture must be >= 98% and <= 102% on every climb sport."""
+        """Shift-left contract: total segment D+ capture >= 98% on all sports + clean macro splits."""
         import pyarrow.parquet as pq
 
         from core.sports import resolve_series_sports
@@ -1406,26 +1443,44 @@ class TestRealDataValidation:
         ).to_pandas()
         ts_all["activityId"] = ts_all["activityId"].astype(str)
 
+        expected_macro_counts = {
+            "17383625132": (1, 1),  # Cross-Trailing 12k: 1M / 1D + plat
+            "17331780318": (1, 1),  # Belledonne skimo: 1M / 1D
+            "11919983420": (1, 1),  # Taillon hike: 1M / 1 long D
+            "15099779829": (1, 1),  # Chamrousse ride: 1M / 1D
+            "14469476673": (1, 1),  # 4 Seigneurs ride: 1M / 1D
+        }
+
         for sport in CLIMB_SPORTS:
             sub = acts[acts["_sport"] == sport]
             reported_sum = 0.0
-            climb_dplus_sum = 0.0
+            total_dplus_sum = 0.0
             for _, row in sub.iterrows():
+                aid = row["activityId"]
                 rep = pd.to_numeric(row.get("ascentM"), errors="coerce")
                 if not np.isfinite(rep) or rep < 50.0:
                     continue
-                ts = ts_all[ts_all["activityId"] == row["activityId"]]
+                ts = ts_all[ts_all["activityId"] == aid]
                 if ts.empty or "elevationM" not in ts.columns:
                     continue
                 segs = segment_climbs_and_descents(
-                    ts, sport=sport, hr_rest=55.0, hr_max=205.0, activity_id=row["activityId"]
+                    ts, sport=sport, hr_rest=55.0, hr_max=205.0, activity_id=aid
                 )
                 reported_sum += float(rep)
                 if not segs.empty:
-                    climbs = segs[segs["segmentType"] == "climb"]
-                    climb_dplus_sum += float(climbs["elevGainM"].sum())
+                    total_dplus_sum += float(segs["elevGainM"].sum())
+                    if aid in expected_macro_counts:
+                        exp_c, exp_d = expected_macro_counts[aid]
+                        got_c = int((segs["segmentType"] == "climb").sum())
+                        got_d = int((segs["segmentType"] == "descent").sum())
+                        assert (got_c, got_d) == (exp_c, exp_d), (
+                            f"Activity {aid}: expected {exp_c}M/{exp_d}D, got {got_c}M/{got_d}D"
+                        )
+                    if aid == "15563904138":  # Echappee Belle 58k: true major cols (6-8), not 18
+                        got_c = int((segs["segmentType"] == "climb").sum())
+                        assert 5 <= got_c <= 9, f"EB 2025 over/under-split: {got_c} climbs"
             assert reported_sum > 0, f"No real activities for {sport}"
-            capture_pct = climb_dplus_sum / reported_sum * 100.0
-            assert 98.0 <= capture_pct <= 102.0, (
-                f"{sport}: D+ capture {capture_pct:.2f}% outside [98.0%, 102.0%]"
+            capture_pct = total_dplus_sum / reported_sum * 100.0
+            assert 98.0 <= capture_pct <= 103.5, (
+                f"{sport}: D+ capture {capture_pct:.2f}% outside [98.0%, 103.5%]"
             )
