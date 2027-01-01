@@ -135,6 +135,11 @@ def render_progression_block(
         "Métrique de progression",
         metric_labels,
         key=f"{key_prefix}_metric",
+        help=(
+            "La tendance utilise l'estimateur robuste de Theil-Sen (médiane des pentes entre "
+            "paires de sorties, insensible aux valeurs extrêmes). Une direction n'est affichée "
+            "que si n ≥ 5 sorties sur ≥ 8 semaines et que l'IC 95 % exclut 0."
+        ),
     )
     metric_col = next(col for col, label in PROGRESSION_METRICS if label == chosen_label)
     trend = _trend_for(matches, trends, metric_col, current_id)
@@ -151,6 +156,10 @@ def render_progression_block(
     has_pa_hr = "paHrPct" in matches.columns and bool(matches["paHrPct"].notna().any())
     if has_pa_hr:
         with st.expander("Découplage Pa:HR (sorties longues ≥ 45 min)", expanded=False):
+            st.caption(
+                "Pa:HR = perte d'efficacité aérobie (vitesse éq. / FC) entre la 1ʳᵉ et la 2ᵉ moitié "
+                "d'une sortie longue. < 5 % = bonne endurance aérobie ; > 10 % = dérive cardiaque marquée."
+            )
             render_echarts(
                 build_decoupling_bar_option(matches, current_id),
                 height=260,
@@ -158,7 +167,10 @@ def render_progression_block(
             )
     elif decoupling_state_key:
         with st.expander("Découplage Pa:HR (sorties longues ≥ 45 min)", expanded=False):
-            st.caption("Calcul à la demande sur les sorties comparables de plus de 45 min.")
+            st.caption(
+                "Pa:HR mesure la dérive cardiaque (perte de vitesse éq. / FC entre la 1ʳᵉ et la 2ᵉ moitié "
+                "d'une sortie ≥ 45 min ; < 5 % = bonne durabilité aérobie). Calcul à la demande."
+            )
             if st.button("Calculer le découplage Pa:HR", key=f"{key_prefix}_pahr_btn", width="stretch"):
                 st.session_state[decoupling_state_key] = True
                 st.rerun()

@@ -27,8 +27,11 @@ from modules.climbs.charts import (
 from modules.climbs.segmentation import (
     CLIMB_SPORTS,
     SPORT_CLIMB_PARAMS,
+    VMA_GROUPS,
     estimate_uphill_vma,
     segment_climbs_and_descents,
+    vma_group_for_sport,
+    vma_group_label,
 )
 from modules.climbs.service import ClimbsService
 
@@ -252,12 +255,55 @@ class TestSegmentation:
                 "prominence_m",
                 "min_gain_m",
                 "min_dist_m",
+                "trim_grade",
+                "grade_window_m",
                 "pause_kmh",
                 "max_grade",
                 "vam_low",
                 "vam_high",
             ):
                 assert key in p, f"Missing {key} for {sport}"
+
+    def test_hybrid_trims_flat_approach_and_plateau_sharpens_grade(self) -> None:
+        """Flat 2 km approach + plateau around a 12% climb must be trimmed for accurate grade/VAM."""
+        df = _build_synthetic_timeseries(
+            [
+                ("flat", 0, 0.0, 10.0),  # 2 km flat approach
+                ("climb", 300, 0.12, 5.0),  # 2.5 km @ 12%, VAM=600 m+/h
+                ("flat", 0, 0.0, 10.0),  # 2 km flat ridge
+                ("descent", -300, -0.15, 12.0),  # 2 km @ -15%
+            ]
+        )
+        segs = segment_climbs_and_descents(
+            df, sport="TRAIL_RUN", hr_rest=55, hr_max=195, activity_id="hybrid-trim"
+        )
+        climbs = segs[segs["segmentType"] == "climb"]
+        assert len(climbs) == 1, f"Expected 1 macro climb, got {len(climbs)}"
+        c = climbs.iloc[0]
+        # Pure climb is 2.5 km at 12%; untrimmed Algo 1 would be ~6.5 km at ~4.6%
+        assert 2.1 <= c["distanceKm"] <= 3.0, f"Flat tails not trimmed: distanceKm={c['distanceKm']}"
+        assert c["avgGrade"] >= 0.10, f"Expected sharp avgGrade >= 10%, got {c['avgGrade']:.3f}"
+        assert c["vamMovMh"] >= 520.0, f"Expected sharp VAM >= 520 m+/h, got {c['vamMovMh']}"
+
+    def test_hybrid_keeps_internal_micro_dip_as_single_climb_with_cum_dplus(self) -> None:
+        """An internal micro-dip (< prominence) must NOT split the climb and D+ must capture both rises."""
+        df = _build_synthetic_timeseries(
+            [
+                ("climb", 200, 0.12, 5.0),  # +200 m
+                ("descent", -15, -0.08, 10.0),  # small 15 m dip (< 30 m prominence)
+                ("climb", 150, 0.12, 5.0),  # +150 m (total net=335 m, total D+=350 m)
+                ("descent", -335, -0.15, 12.0),
+            ]
+        )
+        segs = segment_climbs_and_descents(
+            df, sport="TRAIL_RUN", hr_rest=55, hr_max=195, activity_id="hybrid-dip"
+        )
+        climbs = segs[segs["segmentType"] == "climb"]
+        assert len(climbs) == 1, f"Internal micro-dip fragmented climb into {len(climbs)} segments"
+        # Cumulative smoothed D+ should capture ~340-355 m (not drop the 15 m re-climbed)
+        assert climbs.iloc[0]["elevGainM"] >= 335.0, (
+            f"Expected cumulative D+ >= 335 m, got {climbs.iloc[0]['elevGainM']}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -736,6 +782,82 @@ class TestClimbsService:
             assert "vma_kmh_eq" in summary
             assert "confidence" in summary
             assert summary["sport"] == "TRAIL_RUN"
+            assert summary["vma_group"] == "FOOT_UPHILL"
+            assert summary["vma_group_label"] == "Trail + Rando"
+        finally:
+            api.close()
+
+    def test_vma_groups_pool_trail_and_hike_separate_ride_and_skimo(self, tmp_path: Path) -> None:
+        """Uphill VMA must pool TRAIL_RUN + HIKE together while keeping RIDE and BACKCOUNTRY_SKI separate."""
+        assert tuple(VMA_GROUPS.keys()) == ("FOOT_UPHILL", "RIDE", "BACKCOUNTRY_SKI")
+        assert vma_group_for_sport("TRAIL_RUN") == "FOOT_UPHILL"
+        assert vma_group_for_sport("HIKE") == "FOOT_UPHILL"
+        assert vma_group_for_sport("RIDE") == "RIDE"
+        assert vma_group_for_sport("BACKCOUNTRY_SKI") == "BACKCOUNTRY_SKI"
+        assert vma_group_label("HIKE") == "Trail + Rando"
+        assert vma_group_label("RIDE") == "Cyclisme"
+        assert vma_group_label("BACKCOUNTRY_SKI") == "Ski de rando"
+
+        api = self._make_api_with_data(tmp_path)
+        try:
+            # Add one HIKE and one RIDE activity to the existing TrailRun + BackcountrySki data
+            df_hike = _build_synthetic_timeseries(
+                [("climb", 450, 0.14, 3.5), ("descent", -450, -0.15, 5.0)],
+                start_time="2025-07-01T08:00:00Z",
+                hr_climb=150.0,
+            )
+            df_ride = _build_synthetic_timeseries(
+                [("climb", 500, 0.07, 15.0), ("descent", -500, -0.07, 35.0)],
+                start_time="2025-07-02T08:00:00Z",
+                hr_climb=165.0,
+            )
+            api.store.write_activity_dataset("timeseries", "act-hike-1", df_hike)
+            api.store.write_activity_dataset("timeseries", "act-ride-1", df_ride)
+            acts = api.store.read_csv("activities.csv")
+            extra = pd.DataFrame(
+                [
+                    {
+                        "activityId": "act-hike-1",
+                        "athleteId": "ath-1",
+                        "source": "strava",
+                        "sportType": "Hike",
+                        "name": "Hike Test",
+                        "startTime": "2025-07-01T08:00:00Z",
+                        "distanceKm": 6.5,
+                        "hasTimeseries": True,
+                    },
+                    {
+                        "activityId": "act-ride-1",
+                        "athleteId": "ath-1",
+                        "source": "strava",
+                        "sportType": "Ride",
+                        "name": "Ride Test",
+                        "startTime": "2025-07-02T08:00:00Z",
+                        "distanceKm": 14.0,
+                        "hasTimeseries": True,
+                    },
+                ]
+            )
+            api.store.write_csv("activities.csv", pd.concat([acts, extra], ignore_index=True))
+
+            svc = ClimbsService(api)
+            all_vma = svc.get_all_vma_summaries("ath-1")
+            assert set(all_vma.keys()) == {"FOOT_UPHILL", "RIDE", "BACKCOUNTRY_SKI"}
+
+            trail_only = svc.get_sport_vma_summary("ath-1", "TRAIL_RUN")
+            hike_only = svc.get_sport_vma_summary("ath-1", "HIKE")
+            foot_pooled = all_vma["FOOT_UPHILL"]
+
+            assert foot_pooled["sports"] == ["TRAIL_RUN", "HIKE"]
+            assert foot_pooled["sample_count"] == trail_only["sample_count"] + hike_only["sample_count"]
+            assert foot_pooled["sample_count"] > trail_only["sample_count"]
+            assert svc.get_vma_group_summary("ath-1", "TRAIL_RUN")["vma_mh"] == foot_pooled["vma_mh"]
+            assert svc.get_vma_group_summary("ath-1", "HIKE")["vma_mh"] == foot_pooled["vma_mh"]
+
+            assert all_vma["RIDE"]["sports"] == ["RIDE"]
+            assert all_vma["BACKCOUNTRY_SKI"]["sports"] == ["BACKCOUNTRY_SKI"]
+            assert all_vma["RIDE"]["sample_count"] == 1
+            assert all_vma["BACKCOUNTRY_SKI"]["sample_count"] == 1
         finally:
             api.close()
 

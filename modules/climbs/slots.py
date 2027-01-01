@@ -17,7 +17,7 @@ from core.sports import normalize_sport_type
 from core.ui.components import render_kpi_row
 from core.ui.echarts import render_echarts
 from modules.climbs.charts import build_segmented_elevation_option
-from modules.climbs.segmentation import CLIMB_SPORTS
+from modules.climbs.segmentation import CLIMB_SPORTS, vma_group_label
 from modules.climbs.service import ClimbsService
 from utils.formatting import fmt_decimal, format_duration
 
@@ -103,7 +103,7 @@ def render_activity_climbs_tab(api: Any, ctx: Dict[str, Any]) -> None:
 
     vma_summary = None
     if athlete_id and sport in CLIMB_SPORTS:
-        vma_summary = svc.get_sport_vma_summary(athlete_id, sport)
+        vma_summary = svc.get_vma_group_summary(athlete_id, sport)
 
     kpi_items: list[tuple[str, str, Any]] = [
         ("Montées", str(len(climbs)), None),
@@ -111,12 +111,13 @@ def render_activity_climbs_tab(api: Any, ctx: Dict[str, Any]) -> None:
         ("Meilleur m+/h", fmt_decimal(best_vam, 0) if best_vam > 0 else "—", None),
         ("Meilleur m-/h", fmt_decimal(best_desc, 0) if best_desc > 0 else "—", None),
     ]
-    if vma_summary and vma_summary.get("vma_mh"):
+    if vma_summary and pd.notna(vma_summary.get("vma_mh")):
         vma_mh = vma_summary["vma_mh"]
         vma_kmh = vma_summary.get("vma_kmh_eq")
         conf = vma_summary.get("confidence", "?")
-        sub = f"{fmt_decimal(vma_kmh, 1)} km/h-eq · confiance {conf}" if vma_kmh else f"confiance {conf}"
-        kpi_items.append(("VMA montée est.", f"{fmt_decimal(vma_mh, 0)} m+/h", sub))
+        glabel = vma_summary.get("vma_group_label") or vma_group_label(sport)
+        sub = f"{fmt_decimal(vma_kmh, 1)} km/h-eq · confiance {conf}" if pd.notna(vma_kmh) else f"confiance {conf}"
+        kpi_items.append((f"VMA montée ({glabel})", f"{fmt_decimal(vma_mh, 0)} m+/h", sub))
     render_kpi_row(kpi_items)
 
     # Segmented elevation chart

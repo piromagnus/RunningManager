@@ -6,9 +6,11 @@ BACKCOUNTRY_SKI, TRAIL_RUN, HIKE, and RIDE activities.
 
 Pipeline: GPS/Haversine distance -> barometric spike filter -> centered
 rolling-median smoothing -> uniform 10 m distance grid -> scipy find_peaks
-(prominence) for summits/valleys -> per-segment vertical metrics
-(moving & elapsed VAM, grade, %HRR, cardiac efficiency, Minetti speed-eq,
-cycling W/kg, anomaly flags) -> uphill VMA estimation (3 confidence methods).
+(prominence) for macro summits/valleys -> grade-threshold boundary trimming
+(strips flat approach/plateau tails without splitting internal micro-dips) ->
+cumulative smoothed D+/D- & per-segment vertical metrics (moving & elapsed VAM,
+grade, %HRR, cardiac efficiency, Minetti speed-eq, cycling W/kg, anomaly flags)
+-> grouped uphill VMA estimation (Trail+Rando pooled; Ride & Skimo separate).
 """
 
 from __future__ import annotations
@@ -24,12 +26,27 @@ from core.metrics.physiological import minetti_running_cost
 
 CLIMB_SPORTS: Tuple[str, ...] = ("BACKCOUNTRY_SKI", "TRAIL_RUN", "HIKE", "RIDE")
 
+# Uphill VMA discipline groups: Trail + Hike pooled; Cycling and Skimo strictly separate.
+VMA_GROUPS: Dict[str, Tuple[str, ...]] = {
+    "FOOT_UPHILL": ("TRAIL_RUN", "HIKE"),
+    "RIDE": ("RIDE",),
+    "BACKCOUNTRY_SKI": ("BACKCOUNTRY_SKI",),
+}
+
+VMA_GROUP_LABELS: Dict[str, str] = {
+    "FOOT_UPHILL": "Trail + Rando",
+    "RIDE": "Cyclisme",
+    "BACKCOUNTRY_SKI": "Ski de rando",
+}
+
 SPORT_CLIMB_PARAMS: Dict[str, Dict[str, float]] = {
     "BACKCOUNTRY_SKI": {
         "smooth_s": 30.0,
         "prominence_m": 50.0,
         "min_gain_m": 30.0,
         "min_dist_m": 100.0,
+        "trim_grade": 0.05,
+        "grade_window_m": 100.0,
         "pause_kmh": 1.5,
         "max_grade": 0.60,
         "vam_low": 150.0,
@@ -40,6 +57,8 @@ SPORT_CLIMB_PARAMS: Dict[str, Dict[str, float]] = {
         "prominence_m": 30.0,
         "min_gain_m": 20.0,
         "min_dist_m": 80.0,
+        "trim_grade": 0.04,
+        "grade_window_m": 100.0,
         "pause_kmh": 1.5,
         "max_grade": 0.50,
         "vam_low": 200.0,
@@ -50,6 +69,8 @@ SPORT_CLIMB_PARAMS: Dict[str, Dict[str, float]] = {
         "prominence_m": 40.0,
         "min_gain_m": 25.0,
         "min_dist_m": 100.0,
+        "trim_grade": 0.04,
+        "grade_window_m": 100.0,
         "pause_kmh": 1.0,
         "max_grade": 0.60,
         "vam_low": 100.0,
@@ -60,6 +81,8 @@ SPORT_CLIMB_PARAMS: Dict[str, Dict[str, float]] = {
         "prominence_m": 50.0,
         "min_gain_m": 30.0,
         "min_dist_m": 300.0,
+        "trim_grade": 0.025,
+        "grade_window_m": 200.0,
         "pause_kmh": 2.0,
         "max_grade": 0.25,
         "vam_low": 200.0,
@@ -73,8 +96,32 @@ ASC_FACTOR_BY_SPORT: Dict[str, float] = {
     "BACKCOUNTRY_SKI": 0.012,
     "TRAIL_RUN": 0.01,
     "HIKE": 0.01,
+    "FOOT_UPHILL": 0.01,
     "RIDE": 0.02,
 }
+
+
+def vma_group_for_sport(sport: str) -> str:
+    """Map a canonical sport (or group key) to its uphill VMA discipline group."""
+    key = str(sport or "").upper().strip()
+    if key in VMA_GROUPS:
+        return key
+    for group_key, members in VMA_GROUPS.items():
+        if key in members:
+            return group_key
+    return key
+
+
+def vma_group_sports(group_or_sport: str) -> Tuple[str, ...]:
+    """Return the canonical sports pooled into a VMA discipline group."""
+    group = vma_group_for_sport(group_or_sport)
+    return VMA_GROUPS.get(group, (group,))
+
+
+def vma_group_label(group_or_sport: str) -> str:
+    """Return the French display label for a VMA discipline group."""
+    group = vma_group_for_sport(group_or_sport)
+    return VMA_GROUP_LABELS.get(group, group)
 
 _EARTH_RADIUS_M = 6_371_000.0
 _MAX_GPS_SPEED_KMH = 80.0
@@ -217,6 +264,84 @@ def _resample_to_distance_grid(
     return grid, out
 
 
+def _trim_macro_segment_bounds(
+    grid_m: np.ndarray,
+    grid_elev: np.ndarray,
+    i0: int,
+    i1: int,
+    *,
+    is_climb: bool,
+    trim_grade: float,
+    grade_window_m: float,
+    min_gain_m: float,
+    min_dist_m: float,
+    max_loss_frac: float = 0.15,
+) -> Tuple[int, int]:
+    """Trim leading/trailing flat tails from an Algo 1 prominence span [i0, i1].
+
+    Uses Algo 2's local smoothed grade threshold ONLY on the outer edges so
+    flat valley approaches and summit plateaus are stripped for accurate slope
+    and VAM, while internal micro-replats/micro-dips never split the segment.
+    Falls back to (i0, i1) if trimming would lose > max_loss_frac of elevation
+    change or drop below min_gain_m / min_dist_m.
+    """
+    if i1 - i0 <= 2 or trim_grade <= 0.0:
+        return i0, i1
+    step = float(grid_m[1] - grid_m[0]) if len(grid_m) > 1 else _GRID_STEP_M
+    w = max(1, int(round(grade_window_m / max(step, 1.0))))
+    orig_delta = abs(float(grid_elev[i1] - grid_elev[i0]))
+    if orig_delta < min_gain_m:
+        return i0, i1
+
+    t0 = i0
+    t1 = i1
+
+    # Advance start inward past flat leading approach
+    while t0 < t1 - 1:
+        hi = min(t0 + w, t1)
+        dd = float(grid_m[hi] - grid_m[t0])
+        de = float(grid_elev[hi] - grid_elev[t0])
+        g = de / dd if dd > 0.0 else 0.0
+        if (is_climb and g >= trim_grade) or ((not is_climb) and g <= -trim_grade):
+            break
+        t0 += 1
+
+    # Pull end inward past flat trailing plateau/runout
+    while t1 > t0 + 1:
+        lo = max(t1 - w, t0)
+        dd = float(grid_m[t1] - grid_m[lo])
+        de = float(grid_elev[t1] - grid_elev[lo])
+        g = de / dd if dd > 0.0 else 0.0
+        if (is_climb and g >= trim_grade) or ((not is_climb) and g <= -trim_grade):
+            break
+        t1 -= 1
+
+    if t1 <= t0:
+        return i0, i1
+
+    new_dist = float(grid_m[t1] - grid_m[t0])
+    new_delta = (
+        float(grid_elev[t1] - grid_elev[t0])
+        if is_climb
+        else float(grid_elev[t0] - grid_elev[t1])
+    )
+    if new_dist < min_dist_m or new_delta < min_gain_m:
+        return i0, i1
+    if new_delta < orig_delta * (1.0 - max_loss_frac):
+        return i0, i1
+    return t0, t1
+
+
+def _distance_to_orig_bounds(cum_dist_m: np.ndarray, target_dist_m: float) -> Tuple[int, int]:
+    """Map a target distance on the 10 m grid to (entry_idx, exit_idx) in raw data."""
+    tol = _GRID_STEP_M * 0.6
+    idxs = np.flatnonzero(np.abs(cum_dist_m - target_dist_m) <= tol)
+    if len(idxs) == 0:
+        nearest = int(np.argmin(np.abs(cum_dist_m - target_dist_m)))
+        return nearest, nearest
+    return int(idxs[0]), int(idxs[-1])
+
+
 def segment_climbs_and_descents(
     ts_df: pd.DataFrame,
     *,
@@ -318,29 +443,12 @@ def segment_climbs_and_descents(
     if len(critical_idx) < 2:
         return _empty_segments(activity_id, sport)
 
-    # Map each critical grid index to original data entry/exit indices.
-    # During a pause at constant distance, multiple original points share the
-    # same cum_dist. entry_idx = first point at that distance, exit_idx = last.
-    critical_distances = [float(grid_m[i]) for i in critical_idx]
-    entry_indices: list[int] = []
-    exit_indices: list[int] = []
-    for cd in critical_distances:
-        tol = _GRID_STEP_M * 0.6
-        mask = np.abs(cum_dist_m - cd) <= tol
-        idxs = np.flatnonzero(mask)
-        if len(idxs) == 0:
-            # Fallback: nearest point
-            nearest = int(np.argmin(np.abs(cum_dist_m - cd)))
-            entry_indices.append(nearest)
-            exit_indices.append(nearest)
-        else:
-            entry_indices.append(int(idxs[0]))
-            exit_indices.append(int(idxs[-1]))
-
-    # --- Build segments between consecutive critical points ---
+    # --- Build segments between consecutive critical points (Algo 1 macro + Algo 2 edge trim) ---
     pause_kmh = float(params["pause_kmh"])
     min_gain_m = float(params["min_gain_m"])
     min_dist_m = float(params["min_dist_m"])
+    trim_grade = float(params.get("trim_grade", 0.0))
+    grade_window_m = float(params.get("grade_window_m", 100.0))
     max_grade = float(params["max_grade"])
     vam_low = float(params["vam_low"])
     vam_high = float(params["vam_high"])
@@ -349,30 +457,57 @@ def segment_climbs_and_descents(
     rows: list[Dict[str, Any]] = []
     segment_id = 0
     for ci in range(len(critical_idx) - 1):
-        i0 = critical_idx[ci]
-        i1 = critical_idx[ci + 1]
-        if i1 <= i0:
+        raw_i0 = critical_idx[ci]
+        raw_i1 = critical_idx[ci + 1]
+        if raw_i1 <= raw_i0:
             continue
+
+        raw_dist_m = float(grid_m[raw_i1] - grid_m[raw_i0])
+        raw_elev_delta = float(grid_elev[raw_i1] - grid_elev[raw_i0])
+        is_climb = raw_elev_delta > 0
+
+        # Initial macro filter before trimming
+        if abs(raw_elev_delta) < min_gain_m or raw_dist_m < min_dist_m:
+            continue
+
+        # Hybrid trim: strip leading/trailing flat tails using sport grade threshold
+        i0, i1 = _trim_macro_segment_bounds(
+            grid_m,
+            grid_elev,
+            raw_i0,
+            raw_i1,
+            is_climb=is_climb,
+            trim_grade=trim_grade,
+            grade_window_m=grade_window_m,
+            min_gain_m=min_gain_m,
+            min_dist_m=min_dist_m,
+        )
 
         seg_dist_m = float(grid_m[i1] - grid_m[i0])
         seg_elev_delta = float(grid_elev[i1] - grid_elev[i0])
+        # Cumulative smoothed D+ / D- inside the trimmed macro segment so small
+        # internal undulations are counted accurately without splitting the climb.
+        seg_grid_diffs = np.diff(grid_elev[i0 : i1 + 1])
+        cum_gain = float(seg_grid_diffs[seg_grid_diffs > 0.0].sum())
+        cum_loss = float((-seg_grid_diffs[seg_grid_diffs < 0.0]).sum())
 
-        is_climb = seg_elev_delta > 0
-        elev_gain = max(0.0, seg_elev_delta) if is_climb else 0.0
-        elev_loss = max(0.0, -seg_elev_delta) if not is_climb else 0.0
-        abs_elev_change = abs(seg_elev_delta)
+        elev_gain = max(max(0.0, seg_elev_delta), cum_gain) if is_climb else 0.0
+        elev_loss = max(max(0.0, -seg_elev_delta), cum_loss) if not is_climb else 0.0
+        abs_elev_change = elev_gain if is_climb else elev_loss
 
-        # Filter: minimum gain and distance
         if abs_elev_change < min_gain_m or seg_dist_m < min_dist_m:
             continue
 
         # Original data slice for this segment.
-        # START: use exit_idx of start critical (skip any pause AT the start point,
-        #        e.g. transition pause at a summit before descending).
-        # END: use exit_idx of end critical (include any pause AT the end point
-        #      in elapsed time, e.g. summit transition after a climb).
-        orig_start = exit_indices[ci]
-        orig_end = exit_indices[ci + 1]
+        # START: if untrimmed (i0 == raw_i0), use exit_idx to skip any summit
+        #        transition pause before descending; if trimmed inward, use entry_idx.
+        # END:   if untrimmed (i1 == raw_i1), use exit_idx to include any summit
+        #        transition pause in elapsedSec (excluded from movingSec); if trimmed
+        #        inward past a flat plateau, use entry_idx so trailing pauses stay out.
+        start_entry, start_exit = _distance_to_orig_bounds(cum_dist_m, float(grid_m[i0]))
+        end_entry, end_exit = _distance_to_orig_bounds(cum_dist_m, float(grid_m[i1]))
+        orig_start = start_exit if i0 == raw_i0 else start_entry
+        orig_end = end_exit if i1 == raw_i1 else end_entry
         if orig_end <= orig_start:
             orig_end = min(orig_start + 1, n - 1)
 
@@ -518,6 +653,11 @@ def segment_climbs_and_descents(
 
 
 def _plausible_vam_range(sport: str) -> Tuple[float, float]:
+    if sport == "FOOT_UPHILL":
+        return (
+            min(float(SPORT_CLIMB_PARAMS["TRAIL_RUN"]["vam_low"]), float(SPORT_CLIMB_PARAMS["HIKE"]["vam_low"])),
+            max(float(SPORT_CLIMB_PARAMS["TRAIL_RUN"]["vam_high"]), float(SPORT_CLIMB_PARAMS["HIKE"]["vam_high"])),
+        )
     params = SPORT_CLIMB_PARAMS.get(sport, SPORT_CLIMB_PARAMS["TRAIL_RUN"])
     return float(params["vam_low"]), float(params["vam_high"])
 
@@ -528,7 +668,10 @@ def estimate_uphill_vma(
     sport: str,
     distance_eq_factor: float = 0.01,
 ) -> Dict[str, Any]:
-    """Estimate sport-specific uphill VMA (m+/h AND km/h-eq) from segmented climbs.
+    """Estimate sport- or discipline-group uphill VMA (m+/h AND km/h-eq) from segmented climbs.
+
+    Supports both single canonical sports and discipline groups (e.g. ``FOOT_UPHILL``
+    pooling ``TRAIL_RUN`` + ``HIKE``, while ``RIDE`` and ``BACKCOUNTRY_SKI`` stay separate).
 
     Three confidence methods:
     1. HIGH: duration-binned max VAM at %HRR >= 0.80 + power-law VAM(T)=a*T^b at T=6min
@@ -537,14 +680,19 @@ def estimate_uphill_vma(
     3. LOW: median top-quartile vceMhPerPctHrr x 88% HRR (fallback for skimo/hike
        where athlete rarely exceeds 0.78 HRR).
 
-    Returns dict with sport, vma_mh, vma_kmh_eq, best_vam_mh, best_speed_eq_kmh,
-    median_vce, sample_count, high_hrr_count, confidence, method.
+    Returns dict with sport, vma_group, vma_group_label, vma_mh, vma_kmh_eq,
+    best_vam_mh, best_speed_eq_kmh, median_vce, sample_count, high_hrr_count,
+    confidence, method.
     """
     vam_low, vam_high = _plausible_vam_range(sport)
     asc_factor = ASC_FACTOR_BY_SPORT.get(sport, distance_eq_factor)
+    group_key = vma_group_for_sport(sport)
+    group_label = vma_group_label(group_key)
 
     empty_result: Dict[str, Any] = {
         "sport": sport,
+        "vma_group": group_key,
+        "vma_group_label": group_label,
         "vma_mh": np.nan,
         "vma_kmh_eq": np.nan,
         "best_vam_mh": np.nan,
@@ -648,6 +796,8 @@ def estimate_uphill_vma(
 
     return {
         "sport": sport,
+        "vma_group": group_key,
+        "vma_group_label": group_label,
         "vma_mh": round(vma_mh, 1),
         "vma_kmh_eq": round(vma_kmh_eq, 2),
         "best_vam_mh": round(best_vam_mh, 1),
