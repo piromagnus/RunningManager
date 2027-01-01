@@ -19,11 +19,13 @@ from modules.climbs.charts import build_vam_ranking_option, build_vma_envelope_o
 from modules.climbs.segmentation import (
     CLIMB_SPORTS,
     VMA_GROUPS,
+    format_anomaly_reasons,
     vma_group_for_sport,
     vma_group_label,
     vma_group_sports,
 )
 from modules.climbs.service import ClimbsService
+from modules.climbs.slots import format_ranking_table
 from utils.formatting import fmt_decimal
 
 _SPORT_OPTIONS = list(CLIMB_SPORTS)
@@ -83,8 +85,10 @@ def render_climbs_page(api: Any) -> None:
     metric_col = _metric_col_for(segment_type, sort_label, sort_map)
 
     c5, c6, c7 = st.columns([2, 2, 3])
-    include_anomalies = c5.checkbox("Inclure anomalies auto", key="climbs_inc_anom")
-    include_excluded = c6.checkbox("Inclure exclus", key="climbs_inc_excl")
+    include_anomalies = c5.checkbox(
+        "Inclure alertes auto (vérif. manuelle)", value=True, key="climbs_inc_anom"
+    )
+    include_excluded = c6.checkbox("Inclure exclus manuels", value=False, key="climbs_inc_excl")
     if c7.button("🔄 Recalculer les segments", key="climbs_recompute", width="stretch"):
         recompute_sports = vma_group_sports(sport)
         with api.telemetry.measure(
@@ -102,7 +106,7 @@ def render_climbs_page(api: Any) -> None:
     # --- VMA montée par discipline (Trail+Rando, Cyclisme, Ski de rando) ---
     vma_by_group: dict[str, dict[str, Any]] = {}
     if segment_type == "climb":
-        vma_by_group = svc.get_all_vma_summaries(athlete_id)
+        vma_by_group = svc.get_all_vma_summaries(athlete_id, include_anomalies=include_anomalies)
         vma_cards: list[tuple[str, str, Any]] = []
         for gkey in VMA_GROUPS:
             gs = vma_by_group.get(gkey, {})
@@ -142,8 +146,10 @@ def render_climbs_page(api: Any) -> None:
             med_vce = pd.to_numeric(ranking["vceMhPerPctHrr"], errors="coerce").median()
             if pd.notna(med_vce):
                 kpi_items.append(("Efficacité médiane", f"{fmt_decimal(med_vce, 1)} m+/h/%HRR", None))
+        n_anom = int(ranking["isAnomaly"].sum()) if "isAnomaly" in ranking.columns else 0
         n_excluded = int(ranking["isExcluded"].sum()) if "isExcluded" in ranking.columns else 0
-        kpi_items.append(("Segments classés", str(len(ranking)), f"{n_excluded} exclus" if n_excluded else None))
+        parts = ([f"{n_anom} alertes"] if n_anom else []) + ([f"{n_excluded} exclus"] if n_excluded else [])
+        kpi_items.append(("Segments classés", str(len(ranking)), " · ".join(parts) or None))
     if kpi_items:
         render_kpi_row(kpi_items)
 
@@ -164,7 +170,12 @@ def render_climbs_page(api: Any) -> None:
     if segment_type == "climb":
         active_group = vma_group_for_sport(sport)
         active_vma = vma_by_group.get(active_group, {})
-        group_climbs = svc.get_vma_group_climbs(athlete_id, active_group)
+        group_climbs = svc.get_vma_group_climbs(
+            athlete_id,
+            active_group,
+            include_excluded=include_excluded,
+            include_anomalies=include_anomalies,
+        )
         if not group_climbs.empty:
             render_echarts(
                 build_vma_envelope_option(group_climbs, active_vma, sport=vma_group_label(active_group)),
@@ -173,31 +184,16 @@ def render_climbs_page(api: Any) -> None:
             )
 
     # --- Ranking table ---
-    st.markdown("**Classement détaillé**")
-    display_cols = ["rank", "name", "startTime", "distanceKm", "elevGainM", "elevLossM",
-                    "movingSec", metric_col, "meanHrr", "isExcluded", "isAnomaly"]
-    display_cols = [c for c in display_cols if c in ranking.columns]
-    display_df = ranking[display_cols].copy()
-    rename_map = {
-        "rank": "#", "name": "Activité", "startTime": "Date", "distanceKm": "Dist (km)",
-        "elevGainM": "D+ (m)", "elevLossM": "D- (m)", "movingSec": "Temps (s)",
-        "meanHrr": "%HRR", "isExcluded": "Exclu", "isAnomaly": "Anomalie",
-        "vamMovMh": "m+/h", "descentMovMh": "m-/h", "vceMhPerPctHrr": "m+/h/%HRR",
-        "wKgEst": "W/kg",
-    }
-    display_df = display_df.rename(columns=rename_map)
-    if "Temps (s)" in display_df.columns:
-        display_df["Temps (s)"] = (pd.to_numeric(display_df["Temps (s)"], errors="coerce") / 60.0).round(1)
-        display_df = display_df.rename(columns={"Temps (s)": "Temps (min)"})
-    if "%HRR" in display_df.columns:
-        display_df["%HRR"] = (pd.to_numeric(display_df["%HRR"], errors="coerce") * 100.0).round(0)
-    st.dataframe(display_df, width="stretch", hide_index=True)
+    st.markdown("**Classement détaillé** *(rose = alerte auto à vérifier manuellement)*")
+    st.dataframe(format_ranking_table(ranking, metric_col), width="stretch", hide_index=True)
 
     # --- Quick exclude/restore ---
     with st.expander("🚫 Exclure / Restaurer du classement", expanded=False):
         seg_options = {
-            f"#{int(r['rank'])} — {str(r.get('name') or r.get('activityId'))[:40]} "
-            f"(seg {int(r['segmentId'])}, D+ {r.get('elevGainM', 0):.0f} m)": (
+            f"#{int(r['rank'])} {'⚠️ ' if bool(r.get('isAnomaly', False)) else ''}"
+            f"{str(r.get('name') or r.get('activityId'))[:36]} "
+            f"(seg {int(r['segmentId'])}, D+ {r.get('elevGainM', 0):.0f} m"
+            f"{', ' + format_anomaly_reasons(r.get('anomalyReasons')) if bool(r.get('isAnomaly', False)) else ''})": (
                 str(r["activityId"]), int(r["segmentId"])
             )
             for _, r in ranking.iterrows()

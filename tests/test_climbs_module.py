@@ -901,6 +901,77 @@ class TestClimbsService:
         finally:
             api.close()
 
+    def test_anomalies_included_by_default_and_coherent_across_views(self, tmp_path: Path) -> None:
+        """Auto-flagged anomalies are kept by default for manual review and filtered identically across views."""
+        api = self._make_api_with_data(tmp_path)
+        try:
+            # Add a trail activity with an anomalous climb (extreme VAM/grade)
+            df_anom = _build_synthetic_timeseries(
+                [("climb", 500, 0.50, 15.0), ("descent", -500, -0.30, 20.0)],
+                start_time="2025-06-15T08:00:00Z",
+            )
+            api.store.write_activity_dataset("timeseries", "act-trail-anom", df_anom)
+            acts = api.store.read_csv("activities.csv")
+            acts = pd.concat(
+                [
+                    acts,
+                    pd.DataFrame(
+                        [
+                            {
+                                "activityId": "act-trail-anom",
+                                "athleteId": "ath-1",
+                                "source": "strava",
+                                "sportType": "TrailRun",
+                                "name": "Glitch Trail",
+                                "startTime": "2025-06-15T08:00:00Z",
+                                "distanceKm": 3.0,
+                                "hasTimeseries": True,
+                            }
+                        ]
+                    ),
+                ],
+                ignore_index=True,
+            )
+            api.store.write_csv("activities.csv", acts)
+
+            svc = ClimbsService(api)
+            # Default: anomalies INCLUDED in both ranking and VMA point cloud
+            rank_default = svc.get_ranking("ath-1", sport="TRAIL_RUN", segment_type="climb")
+            cloud_default = svc.get_vma_group_climbs("ath-1", "TRAIL_RUN")
+            cloud_default_climbs = cloud_default[cloud_default["segmentType"] == "climb"]
+            assert rank_default["isAnomaly"].any(), "Anomalies must be visible by default in ranking"
+            assert cloud_default_climbs["isAnomaly"].any(), "Anomalies must be visible by default in point cloud"
+            assert len(rank_default) == len(cloud_default_climbs), "Ranking and point cloud must match"
+
+            # Explicit filter: hiding anomalies hides them in BOTH ranking and point cloud
+            rank_clean = svc.get_ranking(
+                "ath-1", sport="TRAIL_RUN", segment_type="climb", include_anomalies=False
+            )
+            cloud_clean = svc.get_vma_group_climbs("ath-1", "TRAIL_RUN", include_anomalies=False)
+            cloud_clean_climbs = cloud_clean[cloud_clean["segmentType"] == "climb"]
+            assert not rank_clean["isAnomaly"].any()
+            assert not cloud_clean_climbs["isAnomaly"].any()
+            assert len(rank_clean) == len(cloud_clean_climbs)
+
+            # Hover tooltips carry activity name + French anomaly reason in both charts
+            bar_opt = build_vam_ranking_option(rank_default, metric_col="vamMovMh", title="T", y_name="m+/h")
+            env_opt = build_vma_envelope_option(cloud_default, {}, sport="Trail + Rando")
+            bar_json = json.dumps(bar_opt, allow_nan=False)
+            env_json = json.dumps(env_opt, allow_nan=False)
+            assert "Glitch Trail" in bar_json and "Alerte auto" in bar_json
+            assert "Glitch Trail" in env_json and "Alerte auto" in env_json
+
+            # Manual exclusion removes segment from BOTH ranking and point cloud
+            anom_row = rank_default[rank_default["isAnomaly"].astype(bool)].iloc[0]
+            svc.exclude_segment("ath-1", str(anom_row["activityId"]), int(anom_row["segmentId"]))
+            rank_after = svc.get_ranking("ath-1", sport="TRAIL_RUN", segment_type="climb")
+            cloud_after = svc.get_vma_group_climbs("ath-1", "TRAIL_RUN")
+            cloud_after_climbs = cloud_after[cloud_after["segmentType"] == "climb"]
+            assert len(rank_after) == len(rank_clean)
+            assert len(cloud_after_climbs) == len(cloud_clean_climbs)
+        finally:
+            api.close()
+
 
 # ---------------------------------------------------------------------------
 # 6. ECharts builders: JSON validity

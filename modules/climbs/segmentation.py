@@ -116,6 +116,24 @@ ASC_FACTOR_BY_SPORT: Dict[str, float] = {
 }
 
 
+ANOMALY_REASON_LABELS: Dict[str, str] = {
+    "vam_anomaly": "VAM hors plage",
+    "grade_outlier": "Pente extrême",
+    "hr_anomaly": "FC anormale",
+    "pause_dominated": "Pauses > 50%",
+}
+
+
+def format_anomaly_reasons(raw_reasons: Any) -> str:
+    """Format comma-separated anomaly reason codes into concise French labels."""
+    if raw_reasons is None or (isinstance(raw_reasons, float) and math.isnan(raw_reasons)):
+        return ""
+    codes = [c.strip() for c in str(raw_reasons).split(",") if c.strip()]
+    if not codes:
+        return ""
+    return ", ".join(ANOMALY_REASON_LABELS.get(c, c) for c in codes)
+
+
 def vma_group_for_sport(sport: str) -> str:
     """Map a canonical sport (or group key) to its uphill VMA discipline group."""
     key = str(sport or "").upper().strip()
@@ -813,11 +831,14 @@ def estimate_uphill_vma(
     *,
     sport: str,
     distance_eq_factor: float = 0.01,
+    exclude_anomalies: bool = False,
 ) -> Dict[str, Any]:
     """Estimate sport- or discipline-group uphill VMA (m+/h AND km/h-eq) from segmented climbs.
 
     Supports both single canonical sports and discipline groups (e.g. ``FOOT_UPHILL``
     pooling ``TRAIL_RUN`` + ``HIKE``, while ``RIDE`` and ``BACKCOUNTRY_SKI`` stay separate).
+    By default, auto-flagged anomalies are kept (``exclude_anomalies=False``) so the user
+    reviews and excludes them manually; manual exclusions (``isExcluded``) are always honored.
 
     Three confidence methods:
     1. HIGH: duration-binned max VAM at %HRR >= 0.80 + power-law VAM(T)=a*T^b at T=6min
@@ -853,10 +874,10 @@ def estimate_uphill_vma(
         return empty_result
 
     df = climbs_df.copy()
-    # Filter valid climb segments
+    # Filter valid climb segments (auto-anomalies kept by default unless exclude_anomalies=True)
     if "segmentType" in df.columns:
         df = df[df["segmentType"] == "climb"]
-    if "isAnomaly" in df.columns:
+    if exclude_anomalies and "isAnomaly" in df.columns:
         df = df[~df["isAnomaly"].astype(bool)]
     if "isExcluded" in df.columns:
         df = df[~df["isExcluded"].astype(bool)]

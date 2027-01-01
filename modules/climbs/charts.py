@@ -13,7 +13,9 @@ from typing import Any, Dict
 
 import pandas as pd
 
+from core.sports import sport_label
 from core.ui.echarts import PALETTE, base_option
+from modules.climbs.segmentation import format_anomaly_reasons
 
 CLIMB_COLOR = "#F97316"  # Orange
 DESCENT_COLOR = "#38BDF8"  # Sky blue
@@ -170,32 +172,59 @@ def build_vam_ranking_option(
     if df.empty:
         return base_option(title=title, y_name=y_name, zoom=False, legend=False)
 
-    # Build label: rank + activity name (truncated) + D+
+    # Build label + rich hover text for each bar
     labels: list[str] = []
-    values: list[Any] = []
-    colors: list[str] = []
+    bar_items: list[Dict[str, Any]] = []
     for _, row in df.iterrows():
         rank = int(row.get("rank", 0)) if pd.notna(row.get("rank")) else 0
-        name = str(row.get("name") or row.get("activityId") or "")[:28]
-        gain = row.get("elevGainM") or row.get("elevLossM") or 0
+        raw_name = str(row.get("name") or row.get("activityId") or "")
+        name = raw_name[:26]
+        seg_id = int(row.get("segmentId", 0)) if pd.notna(row.get("segmentId")) else 0
+        date_str = str(row.get("startTime") or "")[:10]
+        is_climb = row.get("segmentType") == "climb"
+        gain = row.get("elevGainM") if is_climb else row.get("elevLossM")
         try:
-            gain_str = f"{int(float(gain))}m"
+            gain_str = f"{int(round(float(gain)))} m"
         except (ValueError, TypeError):
             gain_str = ""
-        labels.append(f"#{rank} {name} {gain_str}".strip())
-        values.append(_clean(row["_metric"]))
-        if bool(row.get("isExcluded", False)):
-            colors.append(EXCLUDED_COLOR)
-        elif bool(row.get("isAnomaly", False)):
-            colors.append(ANOMALY_COLOR)
+        try:
+            grade_str = f"{float(row.get('avgGrade', 0.0)) * 100.0:.1f}%"
+        except (ValueError, TypeError):
+            grade_str = ""
+        is_excl = bool(row.get("isExcluded", False))
+        is_anom = bool(row.get("isAnomaly", False))
+        reason_txt = format_anomaly_reasons(row.get("anomalyReasons")) if is_anom else ""
+        prefix = "⚠️ " if is_anom and not is_excl else ("🚫 " if is_excl else "")
+        labels.append(f"#{rank} {prefix}{name} {gain_str}".strip())
+        if is_excl:
+            color = EXCLUDED_COLOR
+        elif is_anom:
+            color = ANOMALY_COLOR
         else:
-            colors.append(CLIMB_COLOR if row.get("segmentType") == "climb" else DESCENT_COLOR)
+            color = CLIMB_COLOR if is_climb else DESCENT_COLOR
+        val = _clean(row["_metric"])
+        tip_parts = [f"<b>#{rank} {raw_name[:42]}</b>" + (f" ({date_str})" if date_str else "")]
+        tip_parts.append(f"Segment #{seg_id} · {gain_str} · pente {grade_str}")
+        tip_parts.append(f"{y_name} : <b>{val}</b>")
+        if is_excl:
+            tip_parts.append("🚫 Exclu manuellement")
+        elif is_anom:
+            tip_parts.append(f"⚠️ Alerte auto : {reason_txt or 'à vérifier'}")
+        bar_items.append(
+            {
+                "name": "<br/>".join(tip_parts),
+                "value": val,
+                "itemStyle": {"color": color},
+            }
+        )
 
     opt = base_option(title=title, x_name="", y_name=y_name, zoom=False, legend=False)
+    opt["tooltip"]["trigger"] = "item"
+    opt["tooltip"]["formatter"] = "{b}"
     opt["xAxis"]["type"] = "value"
     opt["yAxis"]["type"] = "category"
     opt["yAxis"]["data"] = labels[::-1]  # Reverse for top-at-top display
-    opt["yAxis"]["axisLabel"] = {"color": "#64748B", "fontSize": 10, "width": 180, "overflow": "truncate"}
+    opt["yAxis"]["axisLabel"] = {"color": "#64748B", "fontSize": 10, "width": 195, "overflow": "truncate"}
     opt["series"].append(
         {
             "name": y_name,
@@ -203,9 +232,7 @@ def build_vam_ranking_option(
             "barMaxWidth": 24,
             "itemStyle": {"borderRadius": [0, 3, 3, 0]},
             "label": {"show": True, "position": "right", "color": "#94A3B8", "fontSize": 10},
-            "data": [
-                {"value": v, "itemStyle": {"color": c}} for v, c in zip(values[::-1], colors[::-1])
-            ],
+            "data": bar_items[::-1],
         }
     )
     opt["grid"]["left"] = 10
@@ -228,6 +255,7 @@ def build_vma_envelope_option(
         legend=True,
     )
     opt["tooltip"]["trigger"] = "item"
+    opt["tooltip"]["formatter"] = "{b}"
     opt["xAxis"]["type"] = "value"
     opt["xAxis"]["scale"] = True
     opt["yAxis"]["scale"] = True
@@ -247,25 +275,55 @@ def build_vma_envelope_option(
     if df.empty:
         return opt
 
-    # Classify points: valid / excluded / anomaly
+    # Classify points: normal / auto-alert / manually excluded
     def _classify(row: Any) -> str:
         if bool(row.get("isExcluded", False)):
-            return "Exclu"
+            return "Exclu manuel"
         if bool(row.get("isAnomaly", False)):
-            return "Anomalie"
-        return "Valide"
+            return "Alerte auto"
+        return "Normal"
 
     df["_class"] = df.apply(_classify, axis=1)
-    class_colors = {"Valide": VALID_COLOR, "Exclu": EXCLUDED_COLOR, "Anomalie": ANOMALY_COLOR}
+    class_colors = {"Normal": VALID_COLOR, "Alerte auto": ANOMALY_COLOR, "Exclu manuel": EXCLUDED_COLOR}
 
-    for cls, sub in df.groupby("_class"):
-        pts = [[_clean(d), _clean(v)] for d, v in zip(sub["_dur"], sub["_vam"])]
+    for cls in ("Normal", "Alerte auto", "Exclu manuel"):
+        sub = df[df["_class"] == cls]
+        if sub.empty:
+            continue
+        pts = []
+        for _, row in sub.iterrows():
+            dur_val = _clean(row["_dur"])
+            vam_val = _clean(row["_vam"])
+            raw_name = str(row.get("name") or row.get("activityId") or "Activité")[:42]
+            date_str = str(row.get("startTime") or "")[:10]
+            seg_id = int(row.get("segmentId", 0)) if pd.notna(row.get("segmentId")) else 0
+            sp_lbl = sport_label(str(row.get("sport") or "")) if row.get("sport") else ""
+            gain_v = pd.to_numeric(row.get("elevGainM"), errors="coerce")
+            grade_v = pd.to_numeric(row.get("avgGrade"), errors="coerce")
+            hrr_v = pd.to_numeric(row.get("meanHrr"), errors="coerce")
+            parts = [f"<b>{raw_name}</b>" + (f" ({date_str})" if date_str else "")]
+            meta = f"Seg #{seg_id}" + (f" · {sp_lbl}" if sp_lbl else "")
+            if pd.notna(gain_v):
+                meta += f" · D+ {gain_v:.0f} m"
+            if pd.notna(grade_v):
+                meta += f" · {grade_v * 100.0:.1f}%"
+            parts.append(meta)
+            perf = f"Durée {float(row['_dur']):.1f} min · VAM <b>{float(row['_vam']):.0f} m+/h</b>"
+            if pd.notna(hrr_v):
+                perf += f" · {hrr_v * 100.0:.0f}% HRR"
+            parts.append(perf)
+            if cls == "Exclu manuel":
+                parts.append("🚫 Exclu manuellement")
+            elif cls == "Alerte auto":
+                reason_txt = format_anomaly_reasons(row.get("anomalyReasons"))
+                parts.append(f"⚠️ Alerte auto : {reason_txt or 'à vérifier'}")
+            pts.append({"name": "<br/>".join(parts), "value": [dur_val, vam_val]})
         opt["series"].append(
             {
                 "name": cls,
                 "type": "scatter",
-                "symbolSize": 8,
-                "itemStyle": {"color": class_colors.get(cls, PALETTE[0]), "opacity": 0.75},
+                "symbolSize": 9 if cls == "Alerte auto" else 8,
+                "itemStyle": {"color": class_colors.get(cls, PALETTE[0]), "opacity": 0.82},
                 "data": pts,
             }
         )

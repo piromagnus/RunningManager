@@ -17,11 +17,43 @@ from core.sports import normalize_sport_type
 from core.ui.components import render_kpi_row
 from core.ui.echarts import render_echarts
 from modules.climbs.charts import build_segmented_elevation_option
-from modules.climbs.segmentation import CLIMB_SPORTS, vma_group_label
+from modules.climbs.segmentation import CLIMB_SPORTS, format_anomaly_reasons, vma_group_label
 from modules.climbs.service import ClimbsService
 from utils.formatting import fmt_decimal, format_duration
 
 LOGGER = logging.getLogger(__name__)
+
+
+def format_ranking_table(ranking: pd.DataFrame, metric_col: str) -> pd.DataFrame:
+    """Build French-display ranking DataFrame with grade and explicit anomaly reasons."""
+    display_cols = [
+        "rank", "name", "startTime", "segmentId", "distanceKm", "elevGainM", "elevLossM",
+        "avgGrade", "movingSec", metric_col, "meanHrr", "anomalyReasons", "isExcluded",
+    ]
+    display_cols = [c for c in display_cols if c in ranking.columns]
+    df = ranking[display_cols].copy()
+    if "anomalyReasons" in df.columns:
+        df["anomalyReasons"] = df["anomalyReasons"].map(
+            lambda r: f"⚠️ {format_anomaly_reasons(r)}" if format_anomaly_reasons(r) else ""
+        )
+    if "avgGrade" in df.columns:
+        df["avgGrade"] = (pd.to_numeric(df["avgGrade"], errors="coerce") * 100.0).round(1)
+    rename_map = {
+        "rank": "#", "name": "Activité", "startTime": "Date", "segmentId": "Seg",
+        "distanceKm": "Dist (km)", "elevGainM": "D+ (m)", "elevLossM": "D- (m)",
+        "avgGrade": "Pente %", "movingSec": "Temps (s)", "meanHrr": "%HRR",
+        "isExcluded": "Exclu", "anomalyReasons": "Alerte", "vamMovMh": "m+/h",
+        "descentMovMh": "m-/h", "vceMhPerPctHrr": "m+/h/%HRR", "wKgEst": "W/kg",
+    }
+    df = df.rename(columns=rename_map)
+    if "Date" in df.columns:
+        df["Date"] = df["Date"].astype(str).str.slice(0, 10)
+    if "Temps (s)" in df.columns:
+        df["Temps (s)"] = (pd.to_numeric(df["Temps (s)"], errors="coerce") / 60.0).round(1)
+        df = df.rename(columns={"Temps (s)": "Temps (min)"})
+    if "%HRR" in df.columns:
+        df["%HRR"] = (pd.to_numeric(df["%HRR"], errors="coerce") * 100.0).round(0)
+    return df
 
 
 def _segment_table_df(segments: pd.DataFrame) -> pd.DataFrame:
@@ -46,7 +78,11 @@ def _segment_table_df(segments: pd.DataFrame) -> pd.DataFrame:
                 "Pente %": round(float(s.get("avgGrade", 0.0)) * 100.0, 1),
                 "FC moy": round(float(s.get("meanHr", 0.0)), 0) if pd.notna(s.get("meanHr")) else "—",
                 "%HRR": round(float(s.get("meanHrr", 0.0)) * 100.0, 0) if pd.notna(s.get("meanHrr")) else "—",
-                "Anomalie": "⚠️ " + str(s.get("anomalyReasons", "")) if bool(s.get("isAnomaly", False)) else "",
+                "Alerte": (
+                    f"⚠️ {format_anomaly_reasons(s.get('anomalyReasons'))}"
+                    if bool(s.get("isAnomaly", False))
+                    else ""
+                ),
             }
         )
     return pd.DataFrame(rows)

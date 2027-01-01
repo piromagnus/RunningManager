@@ -291,7 +291,7 @@ class ClimbsService:
         max_gain_m: Optional[float] = None,
         sort_by: str = "vamMovMh",
         include_excluded: bool = False,
-        include_anomalies: bool = False,
+        include_anomalies: bool = True,
     ) -> pd.DataFrame:
         """Join cached climbs with activities & exclusions; filter, rank, compute percentiles."""
         sport_norm = normalize_sport_type(sport)
@@ -382,8 +382,24 @@ class ClimbsService:
             out["isExcluded"] = False
         return out
 
-    def get_sport_vma_summary(self, athlete_id: str, sport: str) -> Dict[str, Any]:
-        """Estimate uphill VMA for one sport from non-excluded, non-anomaly climbs."""
+    def _attach_activity_meta(self, df: pd.DataFrame) -> pd.DataFrame:
+        out = df.copy()
+        try:
+            acts = self.store.read_csv("activities.csv")
+            if not acts.empty and "activityId" in acts.columns:
+                keep_cols = [c for c in ("activityId", "name", "startTime", "sportType") if c in acts.columns]
+                acts_sub = acts[keep_cols].copy()
+                acts_sub["activityId"] = acts_sub["activityId"].astype(str)
+                out["activityId"] = out["activityId"].astype(str)
+                out = out.merge(acts_sub, on="activityId", how="left")
+        except Exception:
+            pass
+        return out
+
+    def get_sport_vma_summary(
+        self, athlete_id: str, sport: str, *, include_anomalies: bool = True
+    ) -> Dict[str, Any]:
+        """Estimate uphill VMA for one sport from non-excluded climbs."""
         sport_norm = normalize_sport_type(sport)
         climbs = self.ensure_athlete_climbs(athlete_id, sports=(sport_norm,))
         if climbs.empty:
@@ -392,11 +408,21 @@ class ClimbsService:
         climbs = climbs[climbs["sport"].astype(str) == sport_norm].copy()
         climbs = self._annotate_exclusions(climbs, athlete_id)
         return estimate_uphill_vma(
-            climbs, sport=sport_norm, distance_eq_factor=self._distance_eq_factor()
+            climbs,
+            sport=sport_norm,
+            distance_eq_factor=self._distance_eq_factor(),
+            exclude_anomalies=not include_anomalies,
         )
 
-    def get_vma_group_climbs(self, athlete_id: str, group_or_sport: str) -> pd.DataFrame:
-        """Return cached climb segments pooled for a VMA discipline group with isExcluded."""
+    def get_vma_group_climbs(
+        self,
+        athlete_id: str,
+        group_or_sport: str,
+        *,
+        include_excluded: bool = False,
+        include_anomalies: bool = True,
+    ) -> pd.DataFrame:
+        """Return cached climb segments pooled for a VMA discipline group with metadata & filters."""
         group_sports = vma_group_sports(group_or_sport)
         climbs = self.ensure_athlete_climbs(athlete_id, sports=group_sports)
         if climbs.empty:
@@ -404,22 +430,39 @@ class ClimbsService:
         climbs = climbs[climbs["sport"].astype(str).isin(group_sports)].copy()
         if climbs.empty:
             return pd.DataFrame(columns=list(SEGMENT_COLUMNS))
-        return self._annotate_exclusions(climbs, athlete_id)
+        climbs = self._annotate_exclusions(climbs, athlete_id)
+        climbs = self._attach_activity_meta(climbs)
+        if not include_anomalies and "isAnomaly" in climbs.columns:
+            climbs = climbs[~climbs["isAnomaly"].astype(bool)]
+        if not include_excluded and "isExcluded" in climbs.columns:
+            climbs = climbs[~climbs["isExcluded"].astype(bool)]
+        return climbs.reset_index(drop=True)
 
-    def get_vma_group_summary(self, athlete_id: str, group_or_sport: str) -> Dict[str, Any]:
+    def get_vma_group_summary(
+        self, athlete_id: str, group_or_sport: str, *, include_anomalies: bool = True
+    ) -> Dict[str, Any]:
         """Estimate uphill VMA for a discipline group (Trail+Hike pooled; Ride/Skimo separate)."""
         group_key = vma_group_for_sport(group_or_sport)
         group_sports = vma_group_sports(group_key)
-        climbs = self.get_vma_group_climbs(athlete_id, group_key)
+        climbs = self.get_vma_group_climbs(
+            athlete_id, group_key, include_excluded=True, include_anomalies=include_anomalies
+        )
         summary = estimate_uphill_vma(
-            climbs, sport=group_key, distance_eq_factor=self._distance_eq_factor()
+            climbs,
+            sport=group_key,
+            distance_eq_factor=self._distance_eq_factor(),
+            exclude_anomalies=not include_anomalies,
         )
         summary["sports"] = list(group_sports)
         return summary
 
-    def get_all_vma_summaries(self, athlete_id: str) -> Dict[str, Dict[str, Any]]:
+    def get_all_vma_summaries(
+        self, athlete_id: str, *, include_anomalies: bool = True
+    ) -> Dict[str, Dict[str, Any]]:
         """Estimate uphill VMA for all 3 separated discipline groups."""
         return {
-            group_key: self.get_vma_group_summary(athlete_id, group_key)
+            group_key: self.get_vma_group_summary(
+                athlete_id, group_key, include_anomalies=include_anomalies
+            )
             for group_key in VMA_GROUPS
         }
